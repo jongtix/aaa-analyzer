@@ -54,7 +54,8 @@ jobs:
       - name: Deploy analyzer
         # 컨테이너 healthcheck(내부 /health) 통과까지 대기. healthcheck 정의는 aaa-infra
         # compose 측 반영 사항(analyzer는 포트 미노출 서비스, TECHSPEC 10.3).
-        run: docker compose --project-directory "$AAA_INFRA_DIR" up -d --wait --wait-timeout 180 analyzer
+        # --no-deps: 앱 배포가 redis·mysql 등 의존 서비스를 재생성하지 않게 한다(인프라 이미지 변경은 aaa-infra 소관).
+        run: docker compose --project-directory "$AAA_INFRA_DIR" up -d --no-deps --wait --wait-timeout 180 analyzer
 
       - name: Prune dangling images
         # 배포 성공 시에만 직전 latest 이미지(dangling) 정리. 롤백은 GHCR에서 다이제스트로 재-pull하므로 로컬 캐시와 무관.
@@ -71,7 +72,7 @@ jobs:
           echo "Rolling back to $PREV_DIGEST..."
           docker pull "$PREV_DIGEST"
           ANALYZER_IMAGE="$PREV_DIGEST" \
-            docker compose --project-directory "$AAA_INFRA_DIR" up -d --wait --wait-timeout 180 analyzer
+            docker compose --project-directory "$AAA_INFRA_DIR" up -d --no-deps --wait --wait-timeout 180 analyzer
           echo "Rollback complete."
 
       - name: Notify on failure
