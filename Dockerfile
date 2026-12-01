@@ -52,7 +52,14 @@ RUN rm -rf /usr/local/lib/python3.14/ensurepip \
 # 사본을 정적 번들하므로 지금까지는 문제가 드러나지 않았다. M5에서 처음으로 main.py
 # 기동 경로가 gate_adapter→promotion_gate→lightgbm을 즉시 import하게 되며 크래시가
 # 실전에 노출됐다(2026-08-25 라이브 배포 실패, 수동 롤백으로 v0.12.2 복구 후 확정).
+#
+# 베이스 이미지 내장 OS 패키지 CVE 대응(CVE-2026-124851, libzstd1 HIGH, 2026-12-01) —
+# 최신 python:3.14-slim digest(2026-11-24 빌드)에도 취약한 1.5.7+dfsg-1이 남아 있고, Debian
+# trixie에는 수정판 1.5.7+dfsg-1+deb13u1이 배포돼 있다. 베이스 리빌드를 기다리지 않고 해당
+# 패키지만 타겟 업그레이드한다(collector·notifier의 apk 타겟 업그레이드와 같은 방식, digest 고정 유지).
+# 만료 게이트: tests/test_os_package_override_expiry.py(REVIEW_BY 2026-12-31).
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
