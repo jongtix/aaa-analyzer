@@ -4,13 +4,13 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-      day: "monday"
-      time: "16:00"
+      day: "saturday"
+      time: "04:10"
       timezone: "Asia/Seoul"
     cooldown:
       default-days: 3
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "🐛 fix(deps)"
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
@@ -23,13 +23,13 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-      day: "monday"
-      time: "16:00"
+      day: "saturday"
+      time: "04:10"
       timezone: "Asia/Seoul"
     cooldown:
       default-days: 3
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore(ci)"
     groups:
       actions:
         patterns: ["*"]
@@ -39,13 +39,13 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-      day: "monday"
-      time: "16:00"
+      day: "saturday"
+      time: "04:10"
       timezone: "Asia/Seoul"
     cooldown:
       default-days: 3
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "🐛 fix(deps)"
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
