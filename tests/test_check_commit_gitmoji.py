@@ -73,6 +73,15 @@ class TestCheckSubject:
 
         assert violation is None
 
+    def test_dependabot_fix_deps_title_with_gitmoji_prefix_passes(self):
+        # SPEC-INFRA-CICD-004: Dependabot 접두어를 `🐛 fix(deps)`로 바꿨으므로
+        # 실제 Dependabot 제목이 게이트를 통과해야 한다(릴리스 가능 커밋).
+        subject = "🐛 fix(deps): Bump the minor-and-patch group with 3 updates"
+
+        violation = check_commit_gitmoji.check_subject(subject, REPO_TAGS_BY_LEVEL)
+
+        assert violation is None
+
     def test_fix_commit_with_wrong_type_gitmoji_fails(self):
         # 📝(memo)는 patch_tags에 없다 — fix 타입에는 맞지 않는 gitmoji.
         subject = "📝 fix(analyzer): 잘못된 gitmoji로 시작하는 fix 커밋"
