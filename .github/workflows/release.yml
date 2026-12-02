@@ -7,11 +7,64 @@ on:
   pull_request:
     branches:
       - main
+  # 주간 정기 릴리스 (SPEC-INFRA-CICD-004): 금 22:10 ~ 토 17:10 KST 매시 발화.
+  # GitHub schedule은 수 시간 늦거나 빠질 수 있어 한 번의 예약으로 창을 보장할 수 없다.
+  # 매시 발화하고 gate job이 실제 시작 시각으로 허용 창(토 10:45~13:30, 14:15~17:30 KST)을 판정한다.
+  schedule:
+    - cron: '10 13-23 * * 5'
+    - cron: '10 0-8 * * 6'
+  workflow_dispatch:
 
 permissions: {}  # 워크플로 전체 기본 권한 차단, job별 최소 권한 선언
 
 jobs:
+  # 허용 창 판정 — 모든 이벤트에서 실행한다. schedule이 아니면 판정 없이 진행으로 출력한다.
+  # test는 이 job 결과가 실패해도 PR·push에서 건너뛰지 않는다(필수 체크가 공허하게 통과하는 경로 차단).
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      proceed: ${{ steps.window.outputs.proceed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide release window
+        id: window
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "release-window: proceed=true — event ${EVENT_NAME} is not gated"
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+          else
+            bash .github/scripts/release-window.sh
+          fi
+
+  # 허용 창 판정 스크립트 경계값 시험 (PR에서만).
+  release-window-test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run release-window boundary tests
+        run: bash .github/scripts/release-window.test.sh
+
   test:
+    needs: gate
+    # PR·push에서는 gate 결과와 무관하게 실행, schedule은 허용 창 안일 때만 실행
+    if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.gate.outputs.proceed == 'true') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -111,7 +164,8 @@ jobs:
 
   release:
     needs: test
-    if: github.event_name == 'push'
+    # push(main) · 허용 창을 통과한 schedule · main 대상 workflow_dispatch에서만 릴리스한다
+    if: github.event_name == 'push' || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-release-${{ github.ref_name }}
