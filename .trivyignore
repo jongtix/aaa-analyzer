@@ -30,3 +30,12 @@
 #       레포 내 교정 수단 없음(REQ-CVE-016).
 # 승인: 2026-12-01 (사용자) | 만료: 2026-12-31 (승인일+30일, REQ-CVE-022 기본값)
 CVE-2026-124851 exp:2026-12-31
+
+# CVE-2026-107494, CVE-2026-124709 | libssl3t64 / openssl / openssl-provider-legacy HIGH
+# 사유: 상류-지연(upstream-lag) — Debian trixie에 수정판 3.5.10-1~deb13u1 게시됨,
+#       main에 pin된 python:3.14-slim digest(f57c4c2)는 3.5.9-1~deb13u1로 아직 미반영.
+#       레포 내 교정 수단 없음(REQ-CVE-016, apt-get upgrade 생략 정책).
+#       v0.26.2 Docker 게이트 실패(run 47474205414, 2026-12-05)로 발견.
+# 승인: 2026-12-07 (사용자) | 만료: 2027-01-06 (승인일+30일, REQ-CVE-022 기본값)
+CVE-2026-107494 exp:2027-01-06
+CVE-2026-124709 exp:2027-01-06
