@@ -24,18 +24,10 @@
 # python:3.14-slim digest(a2b82f3) 스캔에서 전부 해소돼 예외가 불필요해졌다.
 # 재발하면 그때 새 승인일·만료일로 다시 등록한다.
 
-# CVE-2026-124851 | libzstd1 HIGH
-# 사유: 상류-지연(upstream-lag) — Debian trixie에 수정판 1.5.7+dfsg-1+deb13u1 게시됨,
-#       python:3.14-slim base(최신 digest, 2026-11-24 빌드)가 아직 이를 반영하지 않은 상태.
-#       레포 내 교정 수단 없음(REQ-CVE-016).
-# 승인: 2026-12-01 (사용자) | 만료: 2026-12-31 (승인일+30일, REQ-CVE-022 기본값)
-CVE-2026-124851 exp:2026-12-31
-
-# CVE-2026-107494, CVE-2026-124709 | libssl3t64 / openssl / openssl-provider-legacy HIGH
-# 사유: 상류-지연(upstream-lag) — Debian trixie에 수정판 3.5.10-1~deb13u1 게시됨,
-#       main에 pin된 python:3.14-slim digest(f57c4c2)는 3.5.9-1~deb13u1로 아직 미반영.
-#       레포 내 교정 수단 없음(REQ-CVE-016, apt-get upgrade 생략 정책).
-#       v0.26.2 Docker 게이트 실패(run 47474205414, 2026-12-05)로 발견.
-# 승인: 2026-12-07 (사용자) | 만료: 2027-01-06 (승인일+30일, REQ-CVE-022 기본값)
-CVE-2026-107494 exp:2027-01-06
-CVE-2026-124709 exp:2027-01-06
+# 2026-12-10: 예외 3건 제거(CVE-2026-124851 libzstd1, CVE-2026-107494·CVE-2026-124709
+# libssl3t64/openssl/openssl-provider-legacy). Dockerfile의 python:3.14-slim digest를
+# 38252129(f57c4c2 → 38252129)로 올렸고, dpkg 실측 결과 수정판 libzstd1 1.5.7+dfsg-1+deb13u1 /
+# openssl 계열 3.5.10-1~deb13u1이 이미 반영돼 예외가 불필요해졌다. 같은 digest에는
+# CVE-2026-136270(libc6·libc-bin, 수정판 2.41-12+deb13u6)의 수정판도 들어 있어, v0.26.4 Docker
+# 게이트 실패(run 48466169473)를 예외 없이 해소한다. 패키지 버전 실측 근거이므로 최종 판정은
+# Docker 게이트가 한다. 재발하면 그때 새 승인일·만료일로 다시 등록한다.
