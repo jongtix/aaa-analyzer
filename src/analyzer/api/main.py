@@ -26,6 +26,8 @@ SPEC-ANALYZER-TRAIN-TUNING-001 M7(REQ-ATT-002/003/004/013): 위 두 배선
 import asyncio
 import contextlib
 import os
+import threading
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -61,6 +63,36 @@ from analyzer.orchestration.wol import UdpBroadcastWolSender
 logger = get_logger(__name__)
 
 _KST = ZoneInfo("Asia/Seoul")
+
+SHUTDOWN_DEADLINE_SECONDS = 30.0
+"""종료 시작 후 프로세스가 끝나야 하는 상한. compose의 `stop_grace_period`(40초)보다
+짧아야 SIGKILL 전에 스스로 끝난다."""
+
+GRACEFUL_HTTP_SHUTDOWN_SECONDS = 5
+"""uvicorn이 처리 중인 HTTP 요청을 기다리는 상한."""
+
+
+def _arm_shutdown_deadline() -> None:
+    """종료 상한 타이머를 켠다 — 시간 안에 끝나지 않으면 프로세스를 강제 종료한다.
+
+    개별 await에 타임아웃을 거는 것만으로는 부족하다. `scheduler.shutdown()`은
+    실행 중인 잡(학습은 수 시간)을 동기로 기다리고, 인터프리터 종료는 남은
+    워커 스레드를 join한다. 데몬 스레드 타이머는 이 구간 모두에서 살아 있다.
+    스스로 끝나지 못해 컨테이너가 남으면 Docker 데몬 재시작 시 `unless-stopped`
+    재기동에서 빠진다(2026-12-09 장애). 정상 종료하면 데몬 스레드라 대기 없이
+    함께 사라진다.
+    """
+
+    def _force_exit() -> None:
+        logger.error(
+            "shutdown deadline exceeded (%.0fs), forcing process exit",
+            SHUTDOWN_DEADLINE_SECONDS,
+        )
+        os._exit(1)
+
+    timer = threading.Timer(SHUTDOWN_DEADLINE_SECONDS, _force_exit)
+    timer.daemon = True
+    timer.start()
 
 
 def wire_weekly_retrain_job(
@@ -295,7 +327,12 @@ def _warm_start_inference_last_cycle(config: InferenceConfig) -> None:
         redis_client.close()
 
 
-async def run(host: str = "0.0.0.0", port: int = 8000) -> None:
+async def run(
+    host: str = "0.0.0.0",
+    port: int = 8000,
+    *,
+    on_shutdown_start: Callable[[], None] | None = None,
+) -> None:
     """상주 부모 프로세스를 시작한다: FastAPI 앱 + cron 잡 + 스트림 컨슈머 배선.
 
     REQ-ATG-002(G-1): `get_automation_config()` 호출은 이 함수 진입 직후
@@ -307,6 +344,10 @@ async def run(host: str = "0.0.0.0", port: int = 8000) -> None:
     fail-fast 관례를 따른다 — Redis 접속 정보가 없으면 기동이 실패한다. 반면
     Redis **연결** 실패는 컨슈머 루프의 재시도 경로가 흡수한다(일시적 두절이
     상주 프로세스를 죽이지 않는다).
+
+    `on_shutdown_start`는 서버가 멈추고 정리를 시작하기 직전에 호출된다. 프로세스를
+    강제 종료하는 상한 타이머는 진입점(`main()`)만 주입한다 — 이 코루틴을 직접
+    실행하는 호출자의 프로세스는 건드리지 않는다.
     """
     config = get_automation_config()
     # REQ-ATG-004: TrainingMetrics는 프로세스당 정확히 1회 생성되어 콜백
@@ -339,11 +380,20 @@ async def run(host: str = "0.0.0.0", port: int = 8000) -> None:
     _warm_start_inference_last_cycle(inference_config)
 
     app = create_app()
-    uvicorn_config = uvicorn.Config(app, host=host, port=port, log_level="info")
+    uvicorn_config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        timeout_graceful_shutdown=GRACEFUL_HTTP_SHUTDOWN_SECONDS,
+    )
     server = uvicorn.Server(uvicorn_config)
     try:
         await server.serve()
     finally:
+        # 아래 정리 단계와 이후의 인터프리터 종료 전체에 상한을 건다.
+        if on_shutdown_start is not None:
+            on_shutdown_start()
         # REQ-AIF-020: 컨슈머 태스크를 명시적으로 취소하고 종료를 기다린다 —
         # 취소를 기다리지 않으면 이벤트 루프가 닫히면서 "Task was destroyed but
         # it is pending" 경고와 함께 미확인 메시지 정리가 누락된다.
@@ -356,7 +406,7 @@ async def run(host: str = "0.0.0.0", port: int = 8000) -> None:
 
 
 def main() -> None:
-    asyncio.run(run())
+    asyncio.run(run(on_shutdown_start=_arm_shutdown_deadline))
 
 
 if __name__ == "__main__":
