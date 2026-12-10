@@ -279,13 +279,7 @@ class StreamConsumer:
         try:
             exit_code = await self._spawn_child(market, trace_id=trace_id)
         finally:
-            await asyncio.to_thread(
-                release_inflight_lock,
-                client,
-                market=market,
-                trade_date=trade_date,
-                token=token,
-            )
+            await self._release_lock(client, market=market, trade_date=trade_date, token=token)
 
         logger.info(
             "inference child finished market=%s trade_date=%s trace_id=%s exit_code=%d",
@@ -296,6 +290,34 @@ class StreamConsumer:
         )
         await self._ack(client, message_id)
         return 1
+
+    async def _release_lock(
+        self, client: Any, *, market: str, trade_date: date, token: str
+    ) -> None:
+        """인-플라이트 락을 해제한다. 해제 실패는 경고로 남기고 전파하지 않는다.
+
+        `finally` 정리 단계에서 호출되므로 여기서 예외를 올리면 진행 중이던 예외
+        (자식 실패, 종료 시의 CancelledError)를 대체한다 — 종료 중 Redis 두절로
+        CancelledError가 ConnectionError로 바뀌면 `start()`가 이를 일시 오류로
+        보고 루프를 계속 돌아 종료가 멈춘다(2026-12-09 SIGKILL 장애). 락은 TTL로
+        자연 만료되므로 해제 실패를 삼켜도 영구 잠김은 없다. `except Exception`은
+        CancelledError를 잡지 않으므로 해제 대기 중의 재취소는 그대로 전파된다.
+        """
+        try:
+            await asyncio.to_thread(
+                release_inflight_lock,
+                client,
+                market=market,
+                trade_date=trade_date,
+                token=token,
+            )
+        except Exception:
+            logger.warning(
+                "인-플라이트 락 해제 실패 — TTL 만료로 자연 해제된다 market=%s trade_date=%s",
+                market,
+                trade_date,
+                exc_info=True,
+            )
 
     async def _ack(self, client: Any, message_id: str) -> None:
         await asyncio.to_thread(client.xack, DAILY_COMPLETE_STREAM, CONSUMER_GROUP, message_id)

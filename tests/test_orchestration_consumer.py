@@ -8,15 +8,17 @@ REQ-AIF-060: 인-플라이트 락으로 동일 (market, trade_date) 중복 스�
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date
 from pathlib import Path
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
 
 from analyzer.inference.config import InferenceConfig
 from analyzer.inference.lock import inflight_lock_key
+from analyzer.orchestration import consumer as consumer_module
 from analyzer.orchestration.consumer import (
     CONSUMER_GROUP,
     CONSUMER_NAME,
@@ -59,6 +61,7 @@ class _FakeRedis:
         self._pending = list(pending or [])
         self.created_groups: list[tuple[str, str, str, bool]] = []
         self.group_create_error: Exception | None = None
+        self.release_error: Exception | None = None
         self.acked: list[str] = []
         self.added: list[tuple[str, dict[str, str]]] = []
         self.values: dict[str, str] = {}
@@ -107,6 +110,8 @@ class _FakeRedis:
         return True
 
     def eval(self, script, numkeys, *args):
+        if self.release_error is not None:
+            raise self.release_error
         key, token = args[0], args[1]
         if self.values.get(key) == token:
             del self.values[key]
@@ -324,6 +329,125 @@ class TestInflightLock:
 
         assert client.values == {}
         assert client.acked == []
+
+
+@pytest.fixture
+def consumer_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    """컨슈머 로거는 `propagate=False`라 caplog 핸들러를 직접 부착해야 기록이 잡힌다."""
+    consumer_module.logger.addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        consumer_module.logger.removeHandler(caplog.handler)
+
+
+def _release_failure_warnings(caplog: pytest.LogCaptureFixture) -> list[object]:
+    return [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and record.exc_info is not None
+        and record.exc_info[0] is RedisConnectionError
+    ]
+
+
+class _BlockingSpawn:
+    """자식 대기 중 취소를 재현하기 위해 스스로는 끝나지 않는 자식."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def __call__(self, market: str, *, trace_id: str) -> int:
+        self.started.set()
+        await asyncio.Event().wait()
+        return 0
+
+
+class TestLockReleaseFailure:
+    """락 해제(정리 단계) 실패가 진행 중인 예외를 대체하지 않는다.
+
+    2026-12-09 운영 장애: 종료 시 자식 대기 중 취소된 컨슈머가 `finally`에서 락을
+    해제하다 Redis 두절로 ConnectionError를 냈고, 그 예외가 CancelledError를
+    대체해 `start()`가 루프를 계속 돌아 컨테이너가 SIGKILL(137)됐다.
+    """
+
+    def test_cancel_during_child_wait_ends_the_task_even_if_lock_release_fails(
+        self, consumer_log: pytest.LogCaptureFixture
+    ):
+        # Arrange
+        client = _FakeRedis(new_messages=[("1-1", _event())])
+        client.release_error = RedisConnectionError("Connection refused")
+        spawn = _BlockingSpawn()
+        consumer = StreamConsumer(
+            config=_config(),
+            client=client,
+            spawn_child=spawn,
+            resolve_trade_date=lambda market: _TRADE_DATE,
+            error_backoff_seconds=0.01,
+        )
+
+        async def _drive() -> tuple[bool, bool]:
+            task = asyncio.create_task(consumer.start())
+            await asyncio.wait_for(spawn.started.wait(), timeout=1.0)
+            task.cancel()
+            # wait()는 타임아웃 시 태스크를 취소하지 않는다 — 수정 전 동작(루프 지속)에서도
+            # 테스트가 매달리지 않고 실패로 끝나도록 상한을 둔다.
+            await asyncio.wait({task}, timeout=1.0)
+            terminated = task.done()
+            cancelled = terminated and task.cancelled()
+            if not terminated:
+                task.cancel()
+                await asyncio.wait({task}, timeout=1.0)
+            return terminated, cancelled
+
+        # Act
+        terminated, cancelled = asyncio.run(_drive())
+
+        # Assert
+        assert terminated, "취소 후에도 컨슈머 태스크가 끝나지 않았다"
+        assert cancelled, "컨슈머 태스크가 취소가 아닌 다른 사유로 끝났다"
+        assert client.acked == []
+        assert _release_failure_warnings(consumer_log)
+
+    def test_release_failure_does_not_mask_the_child_exception(
+        self, consumer_log: pytest.LogCaptureFixture
+    ):
+        # Arrange
+        client = _FakeRedis(new_messages=[("1-1", _event())])
+        client.release_error = RedisConnectionError("Connection refused")
+        spawn = _SpawnRecorder()
+
+        def _boom():
+            raise OSError("자식 프로세스 생성 실패")
+
+        spawn.on_call = _boom
+        consumer, _ = _make_consumer(client, spawn=spawn)
+
+        # Act & Assert
+        with pytest.raises(OSError, match="자식 프로세스 생성 실패"):
+            asyncio.run(consumer.poll_once())
+
+        assert client.acked == []
+        assert _release_failure_warnings(consumer_log)
+
+    def test_release_failure_after_a_successful_child_still_acks(
+        self, consumer_log: pytest.LogCaptureFixture
+    ):
+        """자식이 완주했으면 해제 실패로 메시지를 재처리 대상으로 돌리지 않는다 —
+        남은 락은 TTL로 만료되고, 재처리는 자식을 한 번 더 돌리는 비용만 든다."""
+        # Arrange
+        client = _FakeRedis(new_messages=[("1-1", _event())])
+        client.release_error = RedisConnectionError("Connection refused")
+        consumer, spawn = _make_consumer(client)
+
+        # Act
+        handled = asyncio.run(consumer.poll_once())
+
+        # Assert
+        assert handled == 1
+        assert spawn.calls == ["domestic"]
+        assert client.acked == ["1-1"]
+        assert _release_failure_warnings(consumer_log)
 
 
 class TestStartLoop:
