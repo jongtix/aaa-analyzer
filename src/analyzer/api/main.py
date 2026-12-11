@@ -27,8 +27,9 @@ import asyncio
 import contextlib
 import os
 import threading
+import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -43,11 +44,17 @@ from analyzer.inference.metrics import InferenceMetrics
 from analyzer.inference.redis_client import build_redis_client
 from analyzer.orchestration.config import AutomationConfig, get_automation_config
 from analyzer.orchestration.consumer import StreamConsumer
-from analyzer.orchestration.gate_adapter import build_gate_promotion_fn, compute_data_as_of
+from analyzer.orchestration.gate_adapter import (
+    build_gate_promotion_fn,
+    compute_data_as_of,
+    resolve_gate_timeout_seconds,
+)
 from analyzer.orchestration.manual_run import run_training
 from analyzer.orchestration.metrics import TrainingMetrics
 from analyzer.orchestration.monthly_dispatch import execute_monthly_campaign_run
-from analyzer.orchestration.run_record import make_attempt_id
+from analyzer.orchestration.recovery import PromotionGateFn, RecoveryCoordinator
+from analyzer.orchestration.run_record import RunRecordStore, StageListener, make_attempt_id
+from analyzer.orchestration.runner import RunOutcome
 from analyzer.orchestration.scheduler import (
     DAILY_STALENESS_CHECK_JOB_ID,
     MONTHLY_OPTUNA_TUNING_JOB_ID,
@@ -96,23 +103,115 @@ def _arm_shutdown_deadline() -> None:
     timer.start()
 
 
+def _paramiko_connection_factory(config: AutomationConfig) -> Callable[[], ParamikoSshConnection]:
+    def connection_factory() -> ParamikoSshConnection:
+        return ParamikoSshConnection(
+            host=config.ssh_host,
+            port=config.ssh_port,
+            username=config.ssh_username,
+            private_key_path=config.ssh_private_key_path,
+            known_hosts_path=config.known_hosts_path,
+        )
+
+    return connection_factory
+
+
+def build_recovery_coordinator(
+    *,
+    config: AutomationConfig,
+    metrics: TrainingMetrics,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> RecoveryCoordinator:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001: 주간·월간 논리 실행의 판정·재시도 코디네이터.
+
+    주간 시도는 cron 첫 시도와 같은 `run_training()` → 게이트 경로를 쓰고(REQ-ATR-018,
+    `manual_run.main()`은 쓰지 않는다), 월간 시도는 `execute_monthly_campaign_run()`을
+    쓴다. 실행 기록 디렉터리가 설정되지 않았으면 저장소가 모든 연산을 실패로 알리고,
+    코디네이터는 REQ-ATR-003 경로(자동 조치 없음 + 통지)로 동작한다."""
+    connection_factory = _paramiko_connection_factory(config)
+
+    def gate_fn_factory(data_as_of: date, attempt_id: str) -> PromotionGateFn:
+        return build_gate_promotion_fn(
+            config=config,
+            metrics=metrics,
+            data_as_of=data_as_of,
+            attempt_id=attempt_id,
+            connection_factory=connection_factory,
+        )
+
+    def weekly_attempt(
+        run_id: str, data_as_of: date, attempt_number: int, listener: StageListener
+    ) -> RunOutcome:
+        return run_training(
+            run_kind="weekly",
+            run_id=run_id,
+            market="all",
+            horizon=0,
+            algorithm="all",
+            data_as_of=data_as_of,
+            config=config,
+            metrics=metrics,
+            promotion_gate_fn=gate_fn_factory(data_as_of, make_attempt_id(run_id, attempt_number)),
+            params_from_active_meta=config.active_models_root,
+            attempt_number=attempt_number,
+            stage_listener=listener,
+        )
+
+    def monthly_attempt(
+        run_id: str, data_as_of: date, attempt_number: int, listener: StageListener
+    ) -> None:
+        execute_monthly_campaign_run(
+            run_id=run_id,
+            data_as_of=data_as_of,
+            config=config,
+            wol_sender=UdpBroadcastWolSender(),
+            connection_factory=connection_factory,
+            metrics=metrics,
+            attempt_number=attempt_number,
+            stage_listener=listener,
+        )
+
+    return RecoveryCoordinator(
+        config=config,
+        metrics=metrics,
+        store=RunRecordStore(config.run_record_dir),
+        wol_sender=UdpBroadcastWolSender(),
+        connection_factory=connection_factory,
+        weekly_attempt_fn=weekly_attempt,
+        monthly_attempt_fn=monthly_attempt,
+        gate_fn_factory=gate_fn_factory,
+        gate_timeout_seconds=resolve_gate_timeout_seconds(),
+        sleep_fn=sleep_fn,
+    )
+
+
 def wire_weekly_retrain_job(
     scheduler: SchedulerRegistry,
     *,
     config: AutomationConfig,
     metrics: TrainingMetrics,
+    coordinator: RecoveryCoordinator | None = None,
 ) -> None:
     """REQ-ATG-001/003/005/006: 주간 재학습 cron 잡 하나만 등록하고 스케줄러를
     기동한다 — `register_default_jobs()`(월간/일일 포함)는 호출하지 않는다
     (shall not, no-op cron 잡음 방지).
+
+    SPEC-ANALYZER-TRAIN-RECOVERY-001: `coordinator`가 실행 기록을 만들면 발화는 그
+    코디네이터가 맡는다(동시 실행 확인 → 첫 시도 → 재시도·회수). 실행 기록을 만들지
+    못했거나 `coordinator`가 없으면 아래의 기존 첫 시도를 1회 수행한다(REQ-ATR-003).
     """
 
     def _weekly_job() -> None:
         run_id = new_trace_id()
-        fire_date = datetime.now(_KST).date()
+        fired_at = datetime.now(_KST)
+        fire_date = fired_at.date()
         # REQ-ATG-005: data_as_of는 발화 시점에 한 곳에서 1회 계산되어
         # run_training()과 게이트 CLI 양쪽에 동일하게 주입된다.
         data_as_of = compute_data_as_of(fire_date)
+        if coordinator is not None and coordinator.fire(
+            run_kind="weekly", run_id=run_id, data_as_of=data_as_of, fired_at=fired_at
+        ):
+            return
 
         def connection_factory() -> ParamikoSshConnection:
             return ParamikoSshConnection(
@@ -223,6 +322,7 @@ def wire_monthly_optuna_tuning_job(
     *,
     config: AutomationConfig,
     metrics: TrainingMetrics,
+    coordinator: RecoveryCoordinator | None = None,
 ) -> None:
     """REQ-ATT-002/003/004: 월간 Optuna 재튜닝 cron 잡 하나만 개별
     `register_cron_job()` 호출로 등록한다 — `register_default_jobs()`(주간/
@@ -230,14 +330,21 @@ def wire_monthly_optuna_tuning_job(
 
     스케줄러 기동(`start()`)은 `wire_weekly_retrain_job()`이 이미 수행하므로
     이 함수는 잡 등록만 담당한다.
+
+    SPEC-ANALYZER-TRAIN-RECOVERY-001: `coordinator`의 역할은 주간 잡과 같다.
     """
 
     def _monthly_job() -> None:
         run_id = new_trace_id()
-        fire_date = datetime.now(_KST).date()
+        fired_at = datetime.now(_KST)
+        fire_date = fired_at.date()
         # REQ-ATT-002: data_as_of는 발화 시점에 한 곳에서 1회 계산되어
         # execute_monthly_campaign_run()에 주입된다(주간 잡과 동일 관례).
         data_as_of = compute_data_as_of(fire_date)
+        if coordinator is not None and coordinator.fire(
+            run_kind="monthly", run_id=run_id, data_as_of=data_as_of, fired_at=fired_at
+        ):
+            return
 
         wol_sender = UdpBroadcastWolSender()
 
@@ -358,13 +465,19 @@ async def run(
     # 클로저에 주입된다 — 콜백 내부에서 발화 시마다 재생성하지 않는다.
     metrics = TrainingMetrics()
     scheduler = SchedulerRegistry()
+    coordinator = build_recovery_coordinator(config=config, metrics=metrics)
 
-    wire_weekly_retrain_job(scheduler, config=config, metrics=metrics)
+    wire_weekly_retrain_job(scheduler, config=config, metrics=metrics, coordinator=coordinator)
     # REQ-ATD-005: wire_weekly_retrain_job()이 scheduler.start()를 이미
     # 수행했으므로, 일일 잡은 등록만(start() 재호출 없이) 뒤이어 추가한다.
     wire_daily_staleness_check_job(scheduler, config=config, metrics=metrics)
     # REQ-ATT-002: 월간 잡도 등록만(start() 재호출 없이) 뒤이어 추가한다.
-    wire_monthly_optuna_tuning_job(scheduler, config=config, metrics=metrics)
+    wire_monthly_optuna_tuning_job(
+        scheduler, config=config, metrics=metrics, coordinator=coordinator
+    )
+    # SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-002: 최종 결과가 없는 실행 기록의 판정은
+    # 데몬 스레드에서 돈다 — 아래 HTTP 서빙·컨슈머 기동을 막지 않는다.
+    coordinator.start_resume()
 
     # REQ-AIF-020: 컨슈머는 무한 폴링 루프이므로 await로 붙잡지 않고 백그라운드
     # asyncio 태스크로 기동한다 — 같은 이벤트 루프에서 uvicorn과 공존한다.
@@ -404,6 +517,8 @@ async def run(
         consumer_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await consumer_task
+        # 재시도·막힘 대기 중인 회수 스레드를 깨워 끝낸다 — 종료를 기다리게 하지 않는다.
+        coordinator.stop()
         # REQ-ATG-001: 프로세스 종료 경로에 shutdown() 훅을 추가한다 —
         # 기존에는 종료 지점이 없었다.
         scheduler.shutdown()
