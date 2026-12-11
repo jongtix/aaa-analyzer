@@ -498,8 +498,8 @@ class TestGateCliSubprocessInvocation:
 
 _RERUN_DATA_AS_OF = date(2026, 11, 28)
 _RERUN_PREVIOUS = date(2026, 11, 21)
-_X = ("domestic", 20, "xgboost")
-_Y = ("overseas", 20, "xgboost")
+_X: tuple[str, int, str] = ("domestic", 20, "xgboost")
+_Y: tuple[str, int, str] = ("overseas", 20, "xgboost")
 
 
 def _write_artifact_with_sha(models_root: Path, combo: tuple[str, int, str], day: date) -> Path:
@@ -583,11 +583,23 @@ def _rerun_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return models_root
 
 
-class TestSameDataAsOfGateRerunCharacterization:
-    """plan.md §C-1 특성 테스트: 같은 `data_as_of`로 게이트를 다시 실행하면 지금은
-    이미 승격된 조합 X도 다시 판정한다(research R-7). REQ-ATR-021 구현 전 동작을 고정한다."""
+def _manifest_bytes(models_root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(models_root)): path.read_bytes()
+        for path in sorted(models_root.rglob("*"))
+        if path.is_file() and "manifest" in path.name
+    }
 
-    def test_already_promoted_combo_is_judged_again_and_can_be_held_back(
+
+class TestGateIdempotency:
+    """AC-ATR-021 (맥북 쪽, design.md §7): 상시 게이트가 이미 `data_as_of`로 승격한 조합은
+    다시 판정하지 않고 "이미 승격됨"으로 보고하며, 같은 입력으로 두 번 실행해도
+    매니페스트는 한 번 실행한 뒤와 같다.
+
+    plan.md §C-1 특성 테스트(26229c0)가 고정한 이전 동작 — X 재판정·보류 가능, 재승격 시
+    매니페스트 재기록 — 을 이 클래스가 대체한다."""
+
+    def test_already_promoted_combo_is_reported_without_judging(
         self, _rerun_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         judge = _JudgeSpy({_X: False, _Y: True})
@@ -595,20 +607,128 @@ class TestSameDataAsOfGateRerunCharacterization:
 
         verdicts = _run_rerun_gate(_rerun_env, tmp_path)
 
-        judged = dict(judge.judged)
-        assert set(judged) == {_X, _Y}
-        assert judged[_X].name.endswith(f"{_RERUN_DATA_AS_OF.isoformat()}.json")
-        assert verdicts[_X].promoted is False  # NAS는 X를 held-back으로 기록한다
+        assert [combo for combo, _path in judge.judged] == [_Y]
+        assert verdicts[_X] == PromotionVerdict(
+            market=_X[0],
+            horizon=_X[1],
+            algorithm=_X[2],
+            promoted=True,
+            challenger_rank_ic=0.031,
+            champion_rank_ic=0.012,
+            challenger_trained_date=_RERUN_DATA_AS_OF,
+            already_promoted=True,
+        )
+        assert verdicts[_Y].already_promoted is False
 
-    def test_rerun_rewrites_the_manifest_of_a_repromoted_combo(
+    def test_second_run_leaves_every_manifest_byte_identical(
         self, _rerun_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         monkeypatch.setattr(
             promotion_gate_module, "evaluate_promotion_gate", _JudgeSpy({_X: True, _Y: True})
         )
-        manifest_x = activation_module.activation_manifest_path(_rerun_env, *_X)
-        before = manifest_x.read_bytes()
-
         _run_rerun_gate(_rerun_env, tmp_path)
+        after_first = _manifest_bytes(_rerun_env)
 
-        assert manifest_x.read_bytes() != before  # promoted_at·promotion_basis가 다시 쓰인다
+        verdicts = _run_rerun_gate(_rerun_env, tmp_path)
+
+        assert _manifest_bytes(_rerun_env) == after_first
+        assert verdicts[_Y].already_promoted is True  # 1회차가 Y를 승격했다
+
+    def test_same_date_from_another_path_is_judged_as_before(
+        self, _rerun_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """design.md §7: `initial_deployment` 등 다른 경로로 같은 날짜가 된 조합은
+        그대로 판정한다."""
+        activation_module.write_activation_manifest(
+            _rerun_env,
+            activation_module.ActivationManifest(
+                market=_X[0],
+                horizon=_X[1],
+                algorithm=_X[2],
+                trained_date=_RERUN_DATA_AS_OF,
+                sidecar_sha256="sha",
+                promoted_at="2026-11-29T03:00:00+00:00",
+                promotion_basis={"path": "initial_deployment"},
+            ),
+        )
+        judge = _JudgeSpy({_X: False, _Y: True})
+        monkeypatch.setattr(promotion_gate_module, "evaluate_promotion_gate", judge)
+
+        verdicts = _run_rerun_gate(_rerun_env, tmp_path)
+
+        assert {combo for combo, _path in judge.judged} == {_X, _Y}
+        assert verdicts[_X].already_promoted is False
+
+
+class TestAlreadyPromotedVerdictContract:
+    """REQ-ATR-017 / AC-ATR-017 (verdict 쪽): "이미 승격됨" 항목도 기존 키를 모두 유효한
+    값으로 채우고, 추가 키는 `already_promoted` 하나뿐이다. 일반 판정의 JSON은 그대로다."""
+
+    _LEGACY_KEYS = {
+        "market",
+        "horizon",
+        "algorithm",
+        "promoted",
+        "challenger_rank_ic",
+        "champion_rank_ic",
+        "challenger_trained_date",
+    }
+
+    def _verdict(self, *, already_promoted: bool) -> PromotionVerdict:
+        return PromotionVerdict(
+            market="domestic",
+            horizon=20,
+            algorithm="xgboost",
+            promoted=True,
+            challenger_rank_ic=0.031,
+            champion_rank_ic=0.012,
+            challenger_trained_date=_RERUN_DATA_AS_OF,
+            already_promoted=already_promoted,
+        )
+
+    def test_already_promoted_item_fills_legacy_keys_and_adds_one(self):
+        verdict = self._verdict(already_promoted=True)
+
+        (item,) = json.loads(serialize_verdicts({_X: verdict}))
+
+        assert set(item) == self._LEGACY_KEYS | {"already_promoted"}
+        assert item["already_promoted"] is True
+        # 구버전 역직렬화가 읽는 키만으로 그대로 복원된다(추가 키는 무시된다).
+        legacy = PromotionVerdict(
+            market=item["market"],
+            horizon=item["horizon"],
+            algorithm=item["algorithm"],
+            promoted=item["promoted"],
+            challenger_rank_ic=item["challenger_rank_ic"],
+            champion_rank_ic=item["champion_rank_ic"],
+            challenger_trained_date=date.fromisoformat(item["challenger_trained_date"]),
+        )
+        assert legacy.promoted is True
+        assert legacy.challenger_rank_ic == 0.031
+
+    def test_ordinary_verdict_json_has_only_legacy_keys(self):
+        (item,) = json.loads(serialize_verdicts({_X: self._verdict(already_promoted=False)}))
+
+        assert set(item) == self._LEGACY_KEYS
+
+    def test_roundtrip_keeps_already_promoted(self):
+        verdicts = {_X: self._verdict(already_promoted=True)}
+
+        assert deserialize_verdicts(serialize_verdicts(verdicts)) == verdicts
+
+    def test_legacy_payload_deserializes_as_not_already_promoted(self):
+        payload = json.dumps(
+            [
+                {
+                    "market": "domestic",
+                    "horizon": 20,
+                    "algorithm": "xgboost",
+                    "promoted": True,
+                    "challenger_rank_ic": 0.1,
+                    "champion_rank_ic": 0.0,
+                    "challenger_trained_date": "2026-11-28",
+                }
+            ]
+        )
+
+        assert deserialize_verdicts(payload)[_X].already_promoted is False

@@ -209,6 +209,10 @@ class PromotionVerdict:
     challenger_rank_ic: float
     champion_rank_ic: float
     challenger_trained_date: date
+    already_promoted: bool = False
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-021(design.md §7): 상시 게이트가 이미
+    `challenger_trained_date`로 승격한 조합이라 다시 판정하지 않았다. 이때 나머지 필드는
+    매니페스트 `promotion_basis`에서 채우며 `promoted`는 `True`다."""
 
 
 def evaluate_promotion_gate(

@@ -13,7 +13,7 @@ M4)와 이 모듈이 공유한다 — 양측이 같은 코드로 stdout JSON 라
 import argparse
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -144,21 +144,31 @@ def read_frozen_hyperparameters(
     return frozen
 
 
+_STANDING_GATE_PATH = "standing_gate"
+"""`promotion_gate.evaluate_and_promote()`가 매니페스트 `promotion_basis.path`에 남기는 값."""
+
+
+def _verdict_item(verdict: PromotionVerdict) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "market": verdict.market,
+        "horizon": verdict.horizon,
+        "algorithm": verdict.algorithm,
+        "promoted": verdict.promoted,
+        "challenger_rank_ic": verdict.challenger_rank_ic,
+        "champion_rank_ic": verdict.champion_rank_ic,
+        "challenger_trained_date": verdict.challenger_trained_date.isoformat(),
+    }
+    if verdict.already_promoted:
+        # REQ-ATR-017: 구버전 역직렬화는 위 7개 키만 읽으므로 이 키를 무시한다. 일반
+        # 판정에는 넣지 않아 그 JSON은 이 SPEC 이전과 같다.
+        item["already_promoted"] = True
+    return item
+
+
 def serialize_verdicts(verdicts: Mapping[tuple[str, int, str], PromotionVerdict]) -> str:
     """REQ-ATG-008e: `PromotionVerdict` 매핑을 stdout 단일 JSON 문서로
     직렬화한다 — NAS 측 어댑터와 공유하는 계약."""
-    payload = [
-        {
-            "market": verdict.market,
-            "horizon": verdict.horizon,
-            "algorithm": verdict.algorithm,
-            "promoted": verdict.promoted,
-            "challenger_rank_ic": verdict.challenger_rank_ic,
-            "champion_rank_ic": verdict.champion_rank_ic,
-            "challenger_trained_date": verdict.challenger_trained_date.isoformat(),
-        }
-        for verdict in verdicts.values()
-    ]
+    payload = [_verdict_item(verdict) for verdict in verdicts.values()]
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -176,9 +186,60 @@ def deserialize_verdicts(raw: str) -> dict[tuple[str, int, str], PromotionVerdic
             challenger_rank_ic=item["challenger_rank_ic"],
             champion_rank_ic=item["champion_rank_ic"],
             challenger_trained_date=date.fromisoformat(item["challenger_trained_date"]),
+            already_promoted=item.get("already_promoted", False) is True,
         )
         verdicts[(verdict.market, verdict.horizon, verdict.algorithm)] = verdict
     return verdicts
+
+
+def find_already_promoted(
+    models_root: Path,
+    combos: Iterable[tuple[str, int, str]],
+    data_as_of: date,
+) -> dict[tuple[str, int, str], PromotionVerdict]:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-021(design.md §7): 상시 게이트가 이미
+    `data_as_of` 모델로 승격한 조합을 "이미 승격됨" 판정으로 돌려준다.
+
+    매니페스트의 `trained_date`가 `data_as_of`이고 `promotion_basis.path`가 상시 게이트인
+    조합만 해당한다. 비교 지표는 그 승격 때 기록한 `promotion_basis` 값을 그대로 쓴다
+    (REQ-ATR-017 — 구버전 NAS가 이 항목을 일반 승격으로 기록해도 값이 유효하다). 지표가
+    빠진 매니페스트는 채울 값이 없으므로 이전처럼 판정 대상으로 남긴다."""
+    found: dict[tuple[str, int, str], PromotionVerdict] = {}
+    for market, horizon, algorithm in combos:
+        manifest = activation_module.read_activation_manifest(
+            models_root, market, horizon, algorithm
+        )
+        if manifest is None or manifest.trained_date != data_as_of:
+            continue
+        basis = manifest.promotion_basis
+        challenger_rank_ic = basis.get("challenger_rank_ic")
+        champion_rank_ic = basis.get("champion_rank_ic")
+        if (
+            basis.get("path") != _STANDING_GATE_PATH
+            or not isinstance(challenger_rank_ic, (int, float))
+            or not isinstance(champion_rank_ic, (int, float))
+        ):
+            continue
+        found[(market, horizon, algorithm)] = PromotionVerdict(
+            market=market,
+            horizon=horizon,
+            algorithm=algorithm,
+            promoted=True,
+            challenger_rank_ic=float(challenger_rank_ic),
+            champion_rank_ic=float(champion_rank_ic),
+            challenger_trained_date=data_as_of,
+            already_promoted=True,
+        )
+        logger.info(
+            "gate combo already promoted for data_as_of, not judged again "
+            "market=%s horizon=%s algorithm=%s data_as_of=%s",
+            market,
+            horizon,
+            algorithm,
+            data_as_of,
+            extra={"stage_marker": True},
+        )
+    return found
 
 
 def run_gate(
@@ -200,6 +261,10 @@ def run_gate(
     매핑이며 `train_pooled_models()`가 그 값을 4개 조합 전부에 균일 적용하므로
     (`models.py` 계약), (market,horizon)별로 상이한 동결 파라미터를 반영하려면
     호출을 분리해야 한다 — 함수 계약은 무수정, 호출 패턴만 변경한다.
+
+    SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-021: 같은 `data_as_of`로 다시 실행하면 상시
+    게이트가 이미 승격한 조합은 판정하지 않고 "이미 승격됨"으로 돌려준다
+    (`find_already_promoted()`). 그 조합의 매니페스트는 쓰지 않는다.
     """
     panel_by_market = {
         market: campaign_module._assemble_campaign_dataset(
@@ -211,7 +276,13 @@ def run_gate(
     champion_model_paths = resolve_champion_model_paths(models_root)
     warn_dangling_champions(models_root, champion_model_paths)
 
-    merged_verdicts: dict[tuple[str, int, str], PromotionVerdict] = {}
+    # REQ-ATR-021: 이미 승격된 조합은 판정·매니페스트 갱신 대상에서 뺀다(게이트 멱등).
+    already_promoted = find_already_promoted(models_root, champion_model_paths, data_as_of)
+    champion_model_paths = {
+        combo: path for combo, path in champion_model_paths.items() if combo not in already_promoted
+    }
+
+    merged_verdicts: dict[tuple[str, int, str], PromotionVerdict] = dict(already_promoted)
     for market in MARKETS:
         for horizon in HORIZONS:
             combo_champion_paths = {
