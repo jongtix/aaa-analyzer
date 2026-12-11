@@ -82,6 +82,10 @@ _BACKUP_COUNT = 5
 _configured_loggers: dict[str, logging.Logger] = {}
 
 
+_OPTIONAL_EXTRA_FIELDS: tuple[str, ...] = ("run_id", "attempt")
+"""`extra`로 넘어오면 JSON 필드로 옮기는 값. 지정하지 않은 레코드에는 키가 없다."""
+
+
 class JsonFormatter(logging.Formatter):
     """로그 레코드를 KST 타임스탬프와 Trace ID를 포함한 한 줄 JSON으로 포맷한다."""
 
@@ -103,6 +107,12 @@ class JsonFormatter(logging.Formatter):
         stage_marker = getattr(record, "stage_marker", None)
         if stage_marker is not None:
             payload["stage_marker"] = stage_marker
+        # SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-023: 학습 회수·재시도 로그는 논리 실행
+        # 식별자와 시도 번호를 `extra`로 넘긴다. 같은 이유로 지정한 레코드에만 넣는다.
+        for field_name in _OPTIONAL_EXTRA_FIELDS:
+            value = getattr(record, field_name, None)
+            if value is not None:
+                payload[field_name] = value
         return json.dumps(payload, ensure_ascii=False)
 
 
