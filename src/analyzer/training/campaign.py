@@ -38,6 +38,7 @@ REQ-ATE-023/024/025/026/076: `python -m analyzer.training.campaign`
 """
 
 import argparse
+import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -74,7 +75,11 @@ from analyzer.training.panel_folds import (
     weekly_stride_fold_index_bounds,
 )
 from analyzer.training.split import purged_walk_forward_split
-from analyzer.training.tuning import create_or_resume_study, report_fold_and_maybe_prune
+from analyzer.training.tuning import (
+    create_or_resume_study,
+    optimize_remaining_trials,
+    report_fold_and_maybe_prune,
+)
 
 logger = get_logger(__name__)
 
@@ -258,6 +263,7 @@ def tune_initial_history_hyperparameters(
     trial_count: int = CAMPAIGN_OPTUNA_TRIALS,
     oos_span_years: int = CAMPAIGN_OOS_EVALUATION_SPAN_YEARS,
     trade_dates: pd.DatetimeIndex | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """REQ-ATE-027/028/029: (시장,horizon,algorithm) 조합당 정확히 1회 튜닝하고
     동결할 하이퍼파라미터 딕셔너리를 반환한다 — 평가 구간(REQ-ATE-021) 데이터는
@@ -267,6 +273,9 @@ def tune_initial_history_hyperparameters(
     `trade_dates`를 생략하면 이 함수가 `panel`에서 직접 추출한다(단독
     호출 하위호환). 동일 시장 패널로 이 함수를 여러 조합(algorithm×horizon)에
     걸쳐 반복 호출하는 호출부는 시장당 1회 계산한 축을 넘겨 재계산을 피한다.
+
+    `run_id`(논리 실행 식별자, `TRAIN_RUN_ID`)가 있으면 같은 논리 실행의 이전
+    시도가 끝낸 trial을 빼고 `trial_count`까지 남은 trial만 실행한다(REQ-ATR-022).
     """
     if trade_dates is None:
         trade_dates = extract_global_trade_date_axis(panel)
@@ -292,7 +301,7 @@ def tune_initial_history_hyperparameters(
     # n_jobs>1은 안전성이 검증되지 않았고 n_jobs=1(기본값, 순차 실행)을
     # 유지한다 — 병렬화하려면 먼저 WAL 모드 전환 또는 PostgreSQL 등
     # 동시쓰기에 강한 storage로 교체하는 별도 검증이 선행되어야 한다.
-    study.optimize(objective, n_trials=trial_count)
+    optimize_remaining_trials(study, objective, target_trials=trial_count, run_id=run_id)
     return dict(study.best_params)
 
 
@@ -518,6 +527,7 @@ def _assemble_panels_and_tune_params(
     optuna_storage_dir: Path,
     oos_span_years: int,
     optuna_trials: int,
+    run_id: str | None = None,
 ) -> tuple[
     dict[str, pd.DataFrame],
     dict[str, pd.DatetimeIndex],
@@ -552,6 +562,7 @@ def _assemble_panels_and_tune_params(
             trial_count=optuna_trials,
             oos_span_years=oos_span_years,
             trade_dates=trade_dates_by_market[market],
+            run_id=run_id,
         )
 
     return panels, trade_dates_by_market, frozen_params
@@ -1075,6 +1086,7 @@ def run_walk_forward_campaign_and_activate(
     optuna_trials: int = CAMPAIGN_OPTUNA_TRIALS,
     val_size: int = CAMPAIGN_VAL_SIZE_TRADING_DAYS,
     timeout_hours: float = CAMPAIGN_TIMEOUT_HOURS,
+    run_id: str | None = None,
 ) -> CampaignActivationResult:
     """M6 Part 0 최상위 진입점: `run_walk_forward_campaign()`(M3, 골격) 실행
     직후 각 (시장,horizon) 조합에 대해 `activate_market_horizon_combo()`를
@@ -1086,6 +1098,8 @@ def run_walk_forward_campaign_and_activate(
     패널을 반환하지 않는다). 패널 조립 + 초기 이력 튜닝 블록 자체는
     `_assemble_panels_and_tune_params()`로 두 함수가 공유한다(리뷰
     지적사항: 중복 블록 제거).
+
+    `run_id`(논리 실행 식별자)는 Optuna 잔여 trial 계산에만 쓰인다(REQ-ATR-022).
     """
     deadline = time.monotonic() + timeout_hours * 3600
 
@@ -1098,6 +1112,7 @@ def run_walk_forward_campaign_and_activate(
         optuna_storage_dir,
         oos_span_years,
         optuna_trials,
+        run_id=run_id,
     )
 
     records_by_market_horizon: dict[tuple[str, int], list[MarketHorizonFoldRecord]] = {}
@@ -1199,6 +1214,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # REQ-ATR-022: NAS가 원격 명령에 넣는 논리 실행 식별자로 Optuna 잔여 trial을
+    # 계산한다(새 CLI 인자 없음, REQ-ATR-017). 없거나 비어 있으면 기존처럼 전부 실행.
+    run_id = os.environ.get("TRAIN_RUN_ID") or None
+
     engine = build_trainer_engine()
 
     if args.n_trials is not None:
@@ -1212,6 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
             optuna_storage_dir=args.optuna_storage_dir,
             summary_report_path=args.summary_report_path,
             optuna_trials=args.n_trials,
+            run_id=run_id,
         )
     else:
         activation_result = run_walk_forward_campaign_and_activate(
@@ -1223,6 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
             feature_code_version=args.feature_code_version,
             optuna_storage_dir=args.optuna_storage_dir,
             summary_report_path=args.summary_report_path,
+            run_id=run_id,
         )
     if not activation_result.campaign_result.success:
         print(f"캠페인 실패: {activation_result.campaign_result.error}", file=sys.stderr)
