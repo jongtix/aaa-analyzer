@@ -10,6 +10,7 @@ REQ-AT-030/031: 조립된 데이터셋(`dataset.assemble_dataset()` 출력)을
 코드버전이 바뀌면 자동으로 새 키 → 캐시 미스)에 내장되어 있다(REQ-AT-031).
 """
 
+import os
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
@@ -47,10 +48,17 @@ def save_dataset_to_cache(
     data_as_of: date,
     feature_code_version: str,
 ) -> Path:
-    """조립된 데이터셋을 캐시 키 경로에 Parquet(`pyarrow` 엔진)로 저장한다(REQ-AT-030)."""
+    """조립된 데이터셋을 캐시 키 경로에 Parquet(`pyarrow` 엔진)로 저장한다(REQ-AT-030).
+
+    REQ-ATR-019: 같은 디렉터리의 임시 파일에 다 쓴 뒤 `os.replace()`로 최종 이름에
+    원자적으로 교체한다. 쓰기 도중 중단되면 최종 이름의 파일이 생기지 않으므로
+    로더가 반쯤 쓴 파일을 읽지 않는다(`activation.py` 매니페스트 쓰기 관례와 같다).
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_path(cache_dir, market, data_as_of, feature_code_version)
-    df.to_parquet(path, engine="pyarrow", index=False)
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    df.to_parquet(tmp_path, engine="pyarrow", index=False)
+    os.replace(tmp_path, path)
     return path
 
 
