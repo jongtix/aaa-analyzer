@@ -440,9 +440,14 @@ REMOTE_MOUNT_CHECK_FAILED_EXIT = 2
 def _after_mount_check(mount_script_path: Path, command: str) -> str:
     """디스패치 명령과 같은 멱등 마운트 확인을 먼저 돌린다. 공유가 풀려 있으면 그 아래
     경로가 "없음"과 같은 값을 내므로, 마운트 확인이 실패하면 마운트 스크립트의 종료값과
-    무관하게 `REMOTE_MOUNT_CHECK_FAILED_EXIT`로 끝낸다."""
+    무관하게 `REMOTE_MOUNT_CHECK_FAILED_EXIT`로 끝낸다.
+
+    마운트 스크립트의 표준 출력·오류는 버린다. 운영 스크립트는 성공하면서도
+    `already mounted: …`/`mounted: …`를 쓰고, SSH 세션은 두 출력을 한 콜백으로 넘기므로
+    그대로 두면 뒤 명령의 출력(완료 기록)과 섞여 읽히지 않는다."""
     return (
-        f"{shlex.quote(str(mount_script_path))} || exit {REMOTE_MOUNT_CHECK_FAILED_EXIT}; {command}"
+        f"{shlex.quote(str(mount_script_path))} >/dev/null 2>&1 "
+        f"|| exit {REMOTE_MOUNT_CHECK_FAILED_EXIT}; {command}"
     )
 
 
