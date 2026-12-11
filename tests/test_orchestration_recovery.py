@@ -52,6 +52,7 @@ SUNDAY_FIRE = datetime(2026, 11, 29, 1, 0, tzinfo=KST)
 GATE_TIMEOUT = 2 * 60 * 60.0
 _ATTEMPT_PATTERN = re.compile(r"TRAIN_ATTEMPT_ID=([A-Za-z0-9_-]+)")
 _MERGED_PATTERN = re.compile(r"--(no-)?merged-to-active")
+_MOUNT_GUARD_PATTERN = re.compile(r"^/mac/mount\.sh \|\| exit (\d+); ")
 
 
 def _config(tmp_path: Path) -> AutomationConfig:
@@ -155,6 +156,9 @@ class _FakeMac:
     alive_attempts: set[str] = field(default_factory=set)
     completion: dict[str, str] = field(default_factory=dict)
     staging_present: bool = False
+    mount_lost: bool = False
+    """SMB 공유가 풀려 있고 마운트 스크립트도 다시 붙이지 못한다. 공유 아래 경로는
+    `test -d`에 없는 것처럼 보인다."""
     connect_fails: bool = False
     connect_ok_count: int | None = None
     events: list[tuple[str, ...]] = field(default_factory=list)
@@ -214,8 +218,12 @@ class _FakeConnection:
             if on_output_line is not None:
                 on_output_line(mac.completion[name])
             return CommandResult(exit_code=0)
-        if command.startswith("test -d "):
+        if "test -d " in command and "analyzer.training" not in command:
             mac.events.append(("probe_staging", stamp))
+            mount_guard = _MOUNT_GUARD_PATTERN.match(command)
+            if mac.mount_lost:
+                # 마운트 스크립트를 앞에 두면 그 실패가 지정한 종료코드로 끝난다.
+                return CommandResult(exit_code=int(mount_guard.group(1)) if mount_guard else 1)
             return CommandResult(exit_code=0 if mac.staging_present else 1)
         if "cp -a" in command:
             mac.events.append(("promote", stamp))
@@ -627,6 +635,27 @@ class TestRecoveryOnStartup:
         assert h.record().attempt_count == 2  # OD-8: 게이트만 재실행해도 1회
         assert h.outcomes("retry_scheduled") == {"promotion_gate": 1.0}
         assert h.record().final_result is FinalResult.SUCCEEDED
+
+    @pytest.mark.parametrize("phase", [RunPhase.REMOTE_RUNNING, RunPhase.PROMOTING])
+    def test_unmounted_share_is_a_failed_check_not_promotion_done(
+        self, tmp_path: Path, phase: RunPhase
+    ):
+        """design.md §3 승격 완료 판정: 공유를 확인하지 못하면 "스테이징 없음 = 승격
+        완료"로 보지 않는다. 게이트를 돌리지 않고 확인 실패로 재시도하다 횟수를 쓴다."""
+        h = _harness(tmp_path)
+        _seed(h, phase=phase)
+        h.mac.completion[f"{RUN_ID}-a1"] = "0"
+        h.mac.staging_present = True
+        h.mac.mount_lost = True
+
+        _resume(h)
+
+        assert _remote_work(h) == []
+        assert h.mac.count("promote") == 0
+        assert h.record().final_result is FinalResult.GAVE_UP_EXHAUSTED
+        assert h.outcomes("retry_scheduled") == {"promotion_gate": 3.0}
+        assert h.failures() == {"promotion_gate": 1.0}
+        assert h.counter("success", "success") == 0
 
     def test_monthly_success_runs_post_processing_only(self, tmp_path: Path):
         h = _harness(tmp_path, start=datetime(2027, 2, 1, 9, 0, tzinfo=KST))

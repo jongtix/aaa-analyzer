@@ -61,6 +61,7 @@ from analyzer.orchestration.ssh_dispatch import (
     SshConnection,
     build_any_remote_job_alive_command,
     build_attempt_alive_command,
+    build_staging_probe_command,
     completion_record_path,
     connect_with_retry,
     interpret_liveness_exit_code,
@@ -167,9 +168,14 @@ class _RemoteSession:
         return parse_completion_record("\n".join(lines))
 
     def staging_exists(self, run_id: str) -> bool:
-        """design.md §3 승격 완료 판정: 논리 실행 스테이징 디렉터리가 남아 있는지."""
+        """design.md §3 승격 완료 판정: 논리 실행 스테이징 디렉터리가 남아 있는지.
+        SMB 마운트를 확인하지 못하면 "없음"이 아니라 확인 실패다."""
         staging = self._config.staging_models_root / run_id
-        exit_code, _ = self._run(f"test -d {shlex.quote(str(staging))}")
+        exit_code, _ = self._run(
+            build_staging_probe_command(
+                mount_script_path=self._config.mount_script_path, staging_dir=staging
+            )
+        )
         if exit_code not in (0, 1):
             raise _ProbeFailed(f"스테이징 확인 명령이 종료코드 {exit_code}로 끝났습니다")
         return exit_code == 0

@@ -33,6 +33,7 @@ from analyzer.orchestration.ssh_dispatch import (
     build_attempt_alive_command,
     build_remote_campaign_dispatch_command,
     build_remote_dispatch_command,
+    build_staging_probe_command,
     completion_record_path,
     parse_completion_record,
 )
@@ -418,3 +419,25 @@ def test_two_layer_liveness_checks_under_real_shells(
     assert _pgrep(f"[{run_a[0]}]{run_a[1:]}") == 1
     assert _pgrep(f"[{run_b[0]}]{run_b[1:]}") == 1
     assert _check(check_shell, any_job) == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("mount_exit", "staged", "expected"),
+    [(0, True, 0), (0, False, 1), (1, False, 2), (5, True, 2)],
+    ids=["staged", "not_staged", "mount_exit_1", "mount_exit_5"],
+)
+def test_staging_probe_separates_unmounted_share_from_absent_staging(
+    rig: _Rig, mount_exit: int, staged: bool, expected: int
+):
+    """design.md §3 승격 완료 판정: 마운트 확인이 실패하면 0·1이 아닌 값으로 끝나
+    "스테이징 없음"(1)과 구분된다. 마운트 스크립트가 1로 끝나도 마찬가지다."""
+    staging = rig.staging_root / "run-x"
+    if staged:
+        staging.mkdir(parents=True)
+    command = build_staging_probe_command(mount_script_path=rig.mount_path, staging_dir=staging)
+
+    result = subprocess.run(
+        ["/bin/zsh", "-c", command], env=_env(exit_code=0, mount_exit=mount_exit)
+    )
+
+    assert result.returncode == expected
