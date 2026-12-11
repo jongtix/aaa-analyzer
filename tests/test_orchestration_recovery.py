@@ -86,18 +86,44 @@ def _config(tmp_path: Path) -> AutomationConfig:
     )
 
 
+_MAX_CLOCK_READS = 20_000
+"""코디네이터가 시계를 읽는 횟수 상한. 대기 없이 같은 판정을 되풀이하는 결함은 대기 횟수
+상한에 걸리지 않으므로 이쪽에서 잡는다."""
+
+_MAX_WAITS = 2_000
+"""긴 대기 횟수 상한. 가장 긴 정상 시나리오(월간 막힘 18시간, 15분 간격)도 100회 안쪽이다."""
+
+_MAX_SPAWNED_RUNS = 200
+"""`run_spawned()`가 실행하는 넘겨받은 구동 수 상한."""
+
+
+class _RunawayDriver(BaseException):
+    """구동 루프가 끝나지 않는다. 코디네이터의 `except Exception`에 삼켜지지 않도록
+    `BaseException`에서 파생한다 — 결함이 있으면 테스트가 멈추지 않고 실패한다."""
+
+
 class _Clock:
-    """긴 대기(`wait_fn`)만 시계를 움직인다. 각 대기 뒤 `hooks`를 시각 순으로 실행한다."""
+    """긴 대기(`wait_fn`)만 시계를 움직인다. 각 대기 뒤 `hooks`를 시각 순으로 실행한다.
+
+    읽기·대기 횟수가 상한을 넘으면 `_RunawayDriver`로 테스트를 끝낸다."""
 
     def __init__(self, start: datetime) -> None:
         self.now = start
         self.waits: list[float] = []
         self.hooks: list[tuple[datetime, Callable[[], None]]] = []
+        self.reads = 0
 
     def time(self) -> float:
+        self.reads += 1
+        if self.reads > _MAX_CLOCK_READS:
+            raise _RunawayDriver(
+                f"시계를 {_MAX_CLOCK_READS}회 넘게 읽었습니다 — 판정이 끝나지 않습니다"
+            )
         return self.now.timestamp()
 
     def wait(self, seconds: float) -> bool:
+        if len(self.waits) >= _MAX_WAITS:
+            raise _RunawayDriver(f"{_MAX_WAITS}회 넘게 기다렸습니다 — 최종 결과에 이르지 않습니다")
         self.waits.append(seconds)
         self.now += timedelta(seconds=seconds)
         due = [hook for hook in self.hooks if hook[0] <= self.now]
@@ -301,8 +327,11 @@ class _Harness:
         return loaded
 
     def run_spawned(self) -> None:
-        while self.spawned:
+        for _ in range(_MAX_SPAWNED_RUNS):
+            if not self.spawned:
+                return
             self.spawned.pop(0)()
+        raise _RunawayDriver(f"넘겨받은 구동이 {_MAX_SPAWNED_RUNS}회를 넘었습니다")
 
 
 def _harness(
