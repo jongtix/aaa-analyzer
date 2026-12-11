@@ -7,9 +7,10 @@ REQ-AT-030(Parquet `pyarrow` 엔진 저장)/REQ-AT-031(캐시 히트 시 DB 재�
 
 from datetime import date
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
 
 from analyzer.training.cache import (
     assemble_dataset_cached,
@@ -59,6 +60,29 @@ class TestSaveAndLoadCachedDataset:
         saved_path = save_dataset_to_cache(df, cache_dir, "domestic", date(2026, 8, 8), "v1")
 
         assert saved_path.exists()
+
+
+class TestAtomicCacheWrite:
+    """REQ-ATR-019: 쓰기가 끝난 파일만 최종 캐시 이름으로 보인다."""
+
+    def test_ac_atr_019_interrupted_write_leaves_no_loadable_cache(self, tmp_path: Path):
+        # Arrange — Parquet 쓰기가 일부 바이트를 쓴 뒤 예외로 중단되도록 만든다.
+        df = pd.DataFrame({"trade_date": [date(2026, 8, 8)], "label_D20": [0.05]})
+
+        def _partial_write_then_fail(path: Path, *_args: object, **_kwargs: object) -> None:
+            Path(path).write_bytes(b"PAR1-partial")
+            raise OSError("디스크 쓰기 중단")
+
+        # Act
+        with (
+            patch.object(pd.DataFrame, "to_parquet", side_effect=_partial_write_then_fail),
+            pytest.raises(OSError, match="디스크 쓰기 중단"),
+        ):
+            save_dataset_to_cache(df, tmp_path, "domestic", date(2026, 8, 8), "v1")
+
+        # Assert
+        assert load_cached_dataset(tmp_path, "domestic", date(2026, 8, 8), "v1") is None
+        assert not cache_path(tmp_path, "domestic", date(2026, 8, 8), "v1").exists()
 
 
 class TestAssembleDatasetCached:
