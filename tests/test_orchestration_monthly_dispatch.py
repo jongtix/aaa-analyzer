@@ -8,6 +8,7 @@ AC-ATT-013/014/015/016 — 성공/실패(비정상 종료코드)/타임아웃/SS
 import hashlib
 import inspect
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -407,3 +408,37 @@ class TestSubagentBoundaryGuard:
                 referenced.add(node.attr)
 
         assert not (referenced & forbidden)
+
+
+class TestMonthlyAttemptWiring:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-004/005(design.md §5, research R-8):
+    월간 캠페인 명령도 시도 표식·시도별 trainer 로그·완료 기록을 남긴다."""
+
+    def _dispatch(self, config: AutomationConfig, **overrides: object) -> str:
+        connection = _FakeConnection(exec_results=[CommandResult(exit_code=0)])
+        execute_monthly_campaign_run(
+            run_id="monthly-run-1",
+            data_as_of=date(2026, 9, 1),
+            config=config,
+            wol_sender=_FakeWolSender([True]),
+            connection_factory=lambda: connection,
+            metrics=TrainingMetrics(registry=CollectorRegistry()),
+            combos=(),
+            sleep_fn=lambda _s: None,
+            **overrides,  # pyright: ignore[reportArgumentType]
+        )
+        return connection.executed_commands[0]
+
+    def test_original_attempt_is_number_one(self, tmp_path: Path):
+        command = self._dispatch(_make_config(tmp_path))
+
+        assert "TRAIN_ATTEMPT_ID=monthly-run-1-a1 " in command
+        assert "trainer_monthly-run-1-a1.log" in command
+
+    def test_given_attempt_number_and_completion_record_dir(self, tmp_path: Path):
+        config = replace(_make_config(tmp_path), completion_record_dir=tmp_path / "done")
+
+        command = self._dispatch(config, attempt_number=2)
+
+        assert "TRAIN_ATTEMPT_ID=monthly-run-1-a2 " in command
+        assert str(tmp_path / "done" / "monthly-run-1-a2.exit") in command

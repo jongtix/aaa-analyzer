@@ -32,6 +32,7 @@ from analyzer.orchestration.failure import TrainingRunFailure, handle_training_r
 from analyzer.orchestration.log_retention import sweep_trainer_logs
 from analyzer.orchestration.metrics import TrainingMetrics
 from analyzer.orchestration.promotion_gate import PromotionVerdict
+from analyzer.orchestration.run_record import make_attempt_id
 from analyzer.orchestration.ssh_dispatch import (
     SshConnection,
     build_remote_dispatch_command,
@@ -95,6 +96,7 @@ def execute_scheduled_training_run(
     promotion_gate_fn: Callable[[bool], Mapping[tuple[str, int, str], PromotionVerdict]]
     | None = None,
     params_from_active_meta: Path | None = None,
+    attempt_number: int = 1,
 ) -> RunOutcome:
     """REQ-ATA-010~062: WoL → 30초 대기(REQ-ATA-020) → SSH 연결(재시도 포함) →
     원격 디스패치(터널 수립 내장) → 완료 감지(종료코드) → 프로모션/실패처리까지
@@ -125,7 +127,12 @@ def execute_scheduled_training_run(
     `--params-from-active-meta <경로>`가 추가된다 — 주간 원격 학습이 게이트
     챌린저와 동일한 동결 하이퍼파라미터로 학습하게 하는 유일한 배선 지점이다
     (미지정 시 기존 동작 그대로 유지, 하위 호환).
+
+    `attempt_number`(SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5): 이 디스패치가
+    논리 실행 `run_id`의 몇 번째 시도인지(원래 시도 = 1). 시도 식별자
+    `<run_id>-a<n>`이 원격 표식·trainer 로그·완료 기록 이름에 쓰인다.
     """
+    attempt_id = make_attempt_id(run_id, attempt_number)
     trace_id_token = set_trace_id(run_id)
     try:
         wol_result = send_with_retry(
@@ -192,6 +199,8 @@ def execute_scheduled_training_run(
             mysql_trainer_password=config.mysql_trainer_password,
             trainer_log_base_dir=config.trainer_log_base_dir,
             run_id=run_id,
+            attempt_id=attempt_id,
+            completion_record_dir=config.completion_record_dir,
             params_from_active_meta=params_from_active_meta,
         )
 
@@ -282,8 +291,9 @@ def execute_scheduled_training_run(
         finally:
             # SPEC-OBSV-LOGS-003 REQ-002/006: 디스패치 완료 직후(성공·실패·
             # 타임아웃 무관) 트레이너 로그 보존 sweep. 방금 tee로 기록된
-            # 현재 run_id 파일은 명시 전달해 삭제 대상에서 제외한다.
-            sweep_trainer_logs(current_run_id=run_id)
+            # 현재 시도의 파일(`trainer_<attempt_id>.log`)은 명시 전달해 삭제
+            # 대상에서 제외한다.
+            sweep_trainer_logs(current_run_id=attempt_id)
             # REQ-ATA-032/AC-ATA-006: 성공·실패·타임아웃 무관 SSH 세션을 정리한다.
             # db_tunnel 자체의 해제는 원격 셸 스크립트의 trap이 담당한다
             # (ssh_dispatch.build_remote_dispatch_command).

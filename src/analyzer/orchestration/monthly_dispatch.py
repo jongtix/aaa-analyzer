@@ -35,6 +35,7 @@ from analyzer.common.trace import reset_trace_id, set_trace_id
 from analyzer.orchestration.config import AutomationConfig
 from analyzer.orchestration.log_retention import sweep_trainer_logs
 from analyzer.orchestration.metrics import TrainingMetrics
+from analyzer.orchestration.run_record import make_attempt_id
 from analyzer.orchestration.ssh_dispatch import (
     SshConnection,
     build_remote_campaign_dispatch_command,
@@ -94,6 +95,7 @@ def execute_monthly_campaign_run(
     ssh_retry_interval_seconds: float = 10.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     time_fn: Callable[[], float] = time.time,
+    attempt_number: int = 1,
 ) -> None:
     """월간 원격 캠페인 CLI를 SSH로 직접 디스패치하고 종료코드로 성공/실패를
     판정한다(REQ-ATT-013/014/015).
@@ -101,7 +103,11 @@ def execute_monthly_campaign_run(
     `combos`는 보존 정책(REQ-ATT-017)을 적용할 (시장, horizon, algorithm) 조합
     목록이다 — 기본값 `campaign.POINT_COMBOS`(8개 전체)를 그대로 순회하며,
     이 함수 자신은 어떤 조합도 사전에 배제하지 않는다(REQ-ATT-022/023).
+
+    `attempt_number`(SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5): 원래 시도 = 1.
+    시도 식별자 `<run_id>-a<n>`이 원격 표식·trainer 로그·완료 기록 이름에 쓰인다.
     """
+    attempt_id = make_attempt_id(run_id, attempt_number)
     trace_id_token = set_trace_id(run_id)
     try:
         wol_result = send_with_retry(
@@ -144,6 +150,8 @@ def execute_monthly_campaign_run(
                 mysql_trainer_password=config.mysql_trainer_password,
                 trainer_log_base_dir=config.trainer_log_base_dir,
                 run_id=run_id,
+                attempt_id=attempt_id,
+                completion_record_dir=config.completion_record_dir,
             )
 
             result = connection.exec_command(
@@ -186,7 +194,7 @@ def execute_monthly_campaign_run(
         finally:
             # SPEC-OBSV-LOGS-003 REQ-002/006: 주간 학습 경로(runner.py)와
             # 동일한 단일 sweep 함수를 디스패치 완료 직후 호출한다.
-            sweep_trainer_logs(current_run_id=run_id)
+            sweep_trainer_logs(current_run_id=attempt_id)
             connection.close()
     finally:
         reset_trace_id(trace_id_token)

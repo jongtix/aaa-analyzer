@@ -7,6 +7,7 @@ WoL→SSH→터널+디스패치→완료감지→프로모션/실패처리 전�
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -776,3 +777,54 @@ class TestExecuteScheduledTrainingRunTraceIdPropagation:
         )
 
         assert get_trace_id() is None
+
+
+class TestAttemptWiring:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-004/005: 정기 학습 디스패치는
+    시도 식별자(`<run_id>-a<n>`)로 표식·trainer 로그·완료 기록을 남긴다. 시도
+    번호를 넘기지 않으면 원래 시도(1)다 — 재시도 정책(M3)이 이 값을 넘긴다."""
+
+    def _run(self, tmp_path: Path, **overrides: object) -> _FakeConnection:
+        config = overrides.pop("config", None) or _make_config(tmp_path)
+        connection = _FakeConnection(
+            exec_results=[CommandResult(exit_code=0), CommandResult(exit_code=0)]
+        )
+        execute_scheduled_training_run(
+            run_kind="weekly",
+            run_id="run-1",
+            market="domestic",
+            horizon=5,
+            algorithm="lightgbm",
+            data_as_of=date(2026, 8, 11),
+            config=config,  # pyright: ignore[reportArgumentType]
+            wol_sender=_FakeWolSender([True]),
+            connection_factory=lambda: connection,
+            metrics=TrainingMetrics(registry=CollectorRegistry()),
+            sleep_fn=lambda _s: None,
+            **overrides,  # pyright: ignore[reportArgumentType]
+        )
+        return connection
+
+    def test_original_attempt_is_number_one(self, tmp_path: Path):
+        dispatch_command = self._run(tmp_path).executed_commands[0]
+
+        assert "TRAIN_ATTEMPT_ID=run-1-a1 " in dispatch_command
+        assert "trainer_run-1-a1.log" in dispatch_command
+
+    def test_given_attempt_number_marks_the_dispatch(self, tmp_path: Path):
+        dispatch_command = self._run(tmp_path, attempt_number=3).executed_commands[0]
+
+        assert "TRAIN_ATTEMPT_ID=run-1-a3 " in dispatch_command
+        assert str(_make_config(tmp_path).staging_models_root / "run-1") in dispatch_command
+
+    def test_completion_record_directory_comes_from_config(self, tmp_path: Path):
+        config = replace(_make_config(tmp_path), completion_record_dir=tmp_path / "done")
+
+        dispatch_command = self._run(tmp_path, config=config).executed_commands[0]
+
+        assert str(tmp_path / "done" / "run-1-a1.exit") in dispatch_command
+
+    def test_no_completion_record_when_not_configured(self, tmp_path: Path):
+        dispatch_command = self._run(tmp_path).executed_commands[0]
+
+        assert ".exit" not in dispatch_command

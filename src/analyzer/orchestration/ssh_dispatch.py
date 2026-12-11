@@ -24,8 +24,19 @@ analyzer(NAS)는 MacBook에 직접 로컬 포트포워딩을 열 수 없으므�
 원천적으로 교체되지 않는다(REQ-ATA-062, 상위 오케스트레이터인 `runner.py`가
 이 호출 순서를 강제한다).
 
-REQ-ATA-051: 이 모듈은 SSH 종료코드 판정 외의 별도 완료 시그널링 메커니즘
-(콜백 엔드포인트, 폴링 완료 파일 등)을 도입하지 않는다.
+REQ-ATA-051은 SPEC-ANALYZER-TRAIN-RECOVERY-001 §0.3에서 일부 개정되었다:
+정상 경로(세션이 유지되는 실행)의 1차 완료 판정은 여전히 SSH 종료코드지만,
+원격 학습·캠페인 명령은 SSH 세션과 무관하게 남는 완료 기록을 함께 쓴다
+(REQ-ATR-004). 완료 기록을 판정 근거로 쓰는 쪽은 재시작 뒤 회수 경로뿐이다.
+
+**원격 셸 고정(REQ-ATR-004, design.md §1.1)**: 학습·캠페인 명령은 맥북 로그인
+셸(zsh)이 아니라 `/bin/bash -c`가 해석한다. 파이프라인 직후 같은 문장에서
+`st=("${PIPESTATUS[@]}")`로 상태를 저장해 완료 기록에는 `st[0]`(학습·캠페인
+프로세스)을 쓰고, 셸 종료값은 `st`에서 `pipefail` 규칙으로 다시 계산해 낸다 —
+기록용 명령이 `$?`를 덮어써 정상 경로의 SSH 종료코드가 바뀌지 않게 하기 위해서다.
+`trap '' PIPE`는 SSH 채널이 사라져도 `tee`가 SIGPIPE로 죽지 않게 해, 학습
+프로세스의 출력 파이프가 끊기지 않고 학습 프로세스가 자기 종료코드로 끝나게 한다
+(research R-17: 이것이 없으면 채널 단절 뒤 파이썬이 0·1과 무관하게 120으로 끝났다).
 
 SPEC-ANALYZER-TRAIN-OBSV-001 §2.1/§2.3, REQ-ATO-001/003/009/010/011: `exec_command()`
 내부를 **모든** 호출에 보편 적용되는 폴링 드레인 루프로 재구현한다 — SSH 채널
@@ -58,8 +69,16 @@ from typing import Protocol
 import paramiko
 
 from analyzer.common.logging import get_logger
+from analyzer.orchestration.run_record import validate_identifier
 
 _logger = get_logger(__name__)
+
+_REMOTE_SHELL = "/bin/bash"
+"""REQ-ATR-004: 원격 학습·캠페인 명령을 해석하는 셸. 맥북 로그인 셸(zsh)에는
+`PIPESTATUS`가 없다(`pipestatus`). macOS 기본 `/bin/bash`(3.2)도 배열·
+`PIPESTATUS`·`pipefail`을 지원한다."""
+
+COMPLETION_RECORD_SUFFIX = ".exit"
 
 
 _DEFAULT_CONNECT_TIMEOUT_SECONDS = 15.0
@@ -299,35 +318,92 @@ def _build_db_tunnel_command(
     )
 
 
-def _wrap_with_tunnel_mount_trap(
+def _completion_record_write(completion_record_dir: Path, attempt_id: str) -> str:
+    """REQ-ATR-004: 파이프라인 첫 요소의 종료코드(`st[0]`)를 임시 이름으로 쓴 뒤
+    이름을 바꾼다 — 반쯤 쓰인 기록이 유효 기록으로 읽히지 않는다. 기록 쓰기가
+    실패해도 셸 종료값은 바뀌지 않는다(종료값은 뒤에서 `st`로 다시 계산한다)."""
+    final_path = completion_record_path(completion_record_dir, attempt_id)
+    temp_path = final_path.with_name(f".{final_path.name}.tmp")
+    quoted_temp_path = shlex.quote(str(temp_path))
+    return (
+        f"mkdir -p {shlex.quote(str(completion_record_dir))} && "
+        f"printf '%s\\n' \"${{st[0]}}\" > {quoted_temp_path} "
+        f"&& mv -f {quoted_temp_path} {shlex.quote(str(final_path))}; "
+    )
+
+
+# @MX:WARN: [AUTO] 원격 셸 문장 순서가 종료코드 의미를 결정한다 — `trap '' PIPE`는 파이프라인
+# 앞, `st=("${PIPESTATUS[@]}")`는 파이프라인 바로 다음 문장, 셸 종료값은 `st`에서 재계산.
+# @MX:REASON: 순서가 바뀌면 채널 단절 시 완료 기록이 120이 되거나(trap 누락), 기록용 명령이
+# `$?`를 덮어써 정상 경로 SSH 종료코드가 바뀐다(research R-17, AC-ATR-004 실셸 테스트로 고정).
+def _wrap_attempt_script(
     *,
     tunnel_command: str,
     mount_script_path: Path,
-    inner_command: str,
+    prepare_command: str,
+    pipeline_command: str,
+    attempt_id: str,
+    completion_record_dir: Path | None,
     db_tunnel_local_port: int,
     db_tunnel_remote_port: int,
 ) -> str:
-    """REQ-ATT-005: 터널 수립 + 멱등 마운트 확인 + trap 기반 터널 해제 골격.
+    """REQ-ATT-005 + REQ-ATR-004: 터널 수립 + 멱등 마운트 확인 + trap 기반 터널
+    해제 골격 위에, 셸 고정·SIGPIPE 무시·완료 기록·종료값 재계산을 얹는다.
 
     `build_remote_dispatch_command()`/`build_remote_campaign_dispatch_command()`
-    양쪽이 공유하는 원격 셸 스크립트 뼈대다. `inner_command`는 마운트 확인
-    통과 후 실행될 학습/캠페인 CLI 호출(및 그 tee 로깅)을 완성된 문자열로
-    그대로 받는다 — 이 함수는 그 내용을 알지 못한다(REQ-ATT-005/006 분리
-    원칙 — 골격 추출과 캠페인 CLI 호출 조립은 별개 책임이다).
+    양쪽이 공유한다. `prepare_command`는 마운트 확인 통과 뒤 파이프라인 전에
+    실행할 준비 단계(로그 디렉터리 생성, 주간은 스테이징 비우기)이고,
+    `pipeline_command`는 학습·캠페인 CLI 호출과 그 `tee`다 — 이 함수는 그 내용을
+    알지 못한다(REQ-ATT-005/006 분리 원칙).
 
-    원본 `build_remote_dispatch_command()`의 최종 반환문 조립 로직을 그대로
-    옮긴 것으로, 출력 바이트는 변하지 않는다(AC-ATT-006 회귀 가드).
+    마운트·준비 단계가 실패하면 그 종료값으로 바로 끝난다. 파이프라인이 돌지
+    않았으므로 완료 기록도 남지 않는다(design.md §1.1 — 회수 경로는 "기록 없음 +
+    프로세스 없음 = 사망"으로 판정한다). 정상 경로의 셸 종료값은 구현 전
+    `set -o pipefail; …; exit $?` 형태와 같다(AC-ATR-004).
     """
     quoted_mount_script_path = shlex.quote(str(mount_script_path))
     tunnel_pattern = f"{db_tunnel_local_port}:127.0.0.1:{db_tunnel_remote_port}"
-    return (
+    record_write = (
+        ""
+        if completion_record_dir is None
+        else _completion_record_write(completion_record_dir, attempt_id)
+    )
+    script = (
         f"set -o pipefail; "
         f"{tunnel_command}; "
         f"TUNNEL_PID=$(pgrep -f '{tunnel_pattern}'); "
         f"trap 'kill $TUNNEL_PID 2>/dev/null' EXIT; "
-        f"{quoted_mount_script_path} && {inner_command}; "
-        f"exit $?"
+        f"trap '' PIPE; "
+        f"{quoted_mount_script_path} && {prepare_command} || exit $?; "
+        f"{pipeline_command}; "
+        f'st=("${{PIPESTATUS[@]}}"); '
+        f"{record_write}"
+        f'rc=0; for s in "${{st[@]}}"; do if [ "$s" -ne 0 ]; then rc=$s; fi; done; '
+        f"exit $rc"
     )
+    return f"{_REMOTE_SHELL} -c {shlex.quote(script)}"
+
+
+def _attempt_marker(attempt_id: str) -> str:
+    """design.md §5 시도 표식. 파이썬은 이 값을 읽지 않는다(새 CLI 인자 아님,
+    REQ-ATR-017) — 명령을 해석하는 셸의 인자에 남아 단절 뒤에도 시도를 식별한다."""
+    validate_identifier(attempt_id, what="attempt_id")
+    return f"TRAIN_ATTEMPT_ID={attempt_id} "
+
+
+def completion_record_path(completion_record_dir: Path, attempt_id: str) -> Path:
+    """REQ-ATR-004: 시도 단위로 식별되는 완료 기록의 맥북 쪽 경로."""
+    validate_identifier(attempt_id, what="attempt_id")
+    return completion_record_dir / f"{attempt_id}{COMPLETION_RECORD_SUFFIX}"
+
+
+def parse_completion_record(text: str) -> int | None:
+    """완료 기록 내용(정수 하나)을 종료코드로 읽는다. 형식이 다르면 `None`이다 —
+    회수 경로는 이를 "기록 없음"과 같게 다룬다."""
+    stripped = text.strip()
+    if not stripped.isdigit():
+        return None
+    return int(stripped)
 
 
 def build_remote_dispatch_command(
@@ -345,6 +421,8 @@ def build_remote_dispatch_command(
     mysql_trainer_password: str,
     trainer_log_base_dir: Path,
     run_id: str,
+    attempt_id: str,
+    completion_record_dir: Path | None,
     db_tunnel_username: str = "db_tunnel",
     db_tunnel_port: int = 22,
     db_tunnel_local_port: int = 3306,
@@ -391,9 +469,21 @@ def build_remote_dispatch_command(
     `params_from_active_meta`(REQ-ATG-011, additive, §D M3 허용 예외): 지정되면
     `train.py`의 `--params-from-active-meta <경로>` 플래그를 원격 학습 CLI
     호출에 추가한다 — 주간 원격 학습이 챔피언 동결 하이퍼파라미터로 학습하게
-    된다. 미지정(기본값 `None`) 시 기존 명령 문자열과 byte-identical하다
-    (하위 호환).
+    된다. 미지정(기본값 `None`) 시 그 플래그만 빠진다.
+
+    SPEC-ANALYZER-TRAIN-RECOVERY-001(REQ-ATR-004/005, design.md §5):
+    `attempt_id`(`<run_id>-a<n>`)는 시도 표식·trainer 로그 이름·완료 기록 이름에
+    쓰인다. `completion_record_dir`가 `None`이면 완료 기록을 쓰지 않는다(설정이
+    아직 없는 배포). `staging_models_root`는 논리 실행 단위 스테이징
+    (`staging/<run_id>`)이며, 시도마다 마운트 확인 뒤 비우고 쓴다 — 스테이징
+    루트 자체를 비우는 사고를 막기 위해 마지막 경로 요소가 `run_id`가 아니면
+    조립을 거부한다.
     """
+    if staging_models_root.name != run_id:
+        raise ValueError(
+            f"스테이징 경로의 마지막 요소가 run_id가 아닙니다: {staging_models_root} / {run_id!r}"
+        )
+    marker = _attempt_marker(attempt_id)
     quoted_calendar_code = shlex.quote(calendar_code)
     quoted_cache_dir = shlex.quote(str(cache_dir))
     quoted_staging_models_root = shlex.quote(str(staging_models_root))
@@ -403,7 +493,7 @@ def build_remote_dispatch_command(
     quoted_mysql_database = shlex.quote(mysql_database)
     quoted_mysql_trainer_password = shlex.quote(mysql_trainer_password)
     quoted_run_id = shlex.quote(run_id)
-    trainer_log_path = trainer_log_base_dir / f"trainer_{run_id}.log"
+    trainer_log_path = trainer_log_base_dir / f"trainer_{attempt_id}.log"
     quoted_trainer_log_path = shlex.quote(str(trainer_log_path))
     quoted_trainer_log_base_dir = shlex.quote(str(trainer_log_base_dir))
     params_from_active_meta_arg = (
@@ -420,11 +510,17 @@ def build_remote_dispatch_command(
         db_tunnel_local_port=db_tunnel_local_port,
         db_tunnel_remote_port=db_tunnel_remote_port,
     )
-    train_command = (
+    prepare_command = (
         # F3: mkdir -p로 트레이너 로그 디렉터리를 tee보다 먼저 생성한다 —
         # promote_staging_to_active()의 mkdir -p 관례와 동일하게, 디렉터리가
         # 없으면 원격 tee 자체가 실패해 트레이너 파일이 기록되지 않는다.
         f"mkdir -p {quoted_trainer_log_base_dir} && "
+        # design.md §5: 재시도가 실패한 시도의 산출물 위에 쓰지 않도록 논리 실행
+        # 스테이징을 비운다. 원래 시도에서는 경로가 없어 아무 일도 하지 않는다.
+        f"rm -rf {quoted_staging_models_root}"
+    )
+    train_command = (
+        f"{marker}"
         f"MYSQL_HOST=127.0.0.1 MYSQL_PORT={db_tunnel_local_port} "
         f"MYSQL_DATABASE={quoted_mysql_database} "
         f"MYSQL_TRAINER_PASSWORD={quoted_mysql_trainer_password} "
@@ -443,15 +539,18 @@ def build_remote_dispatch_command(
         # 영속 기록하면서(tee), 동일 바이트가 여전히 SSH 채널(stdout)로도
         # 흘러가게 유지한다 — 채널 드레인 루프(REQ-ATO-001)가 그 스트림을
         # 계속 소비하고, stage_marker 필드 기반 저볼륨 릴레이(REQ-ATO-002)만
-        # 걸러 릴레이한다. `set -o pipefail`(아래)이 tee를 거친 뒤에도
-        # train_command 자신의 종료코드가 최종 결과로 전달되게 한다.
+        # 걸러 릴레이한다. 골격이 PIPESTATUS로 train_command 자신의 종료코드를
+        # 완료 기록에 쓰고, pipefail 규칙으로 셸 종료값을 다시 계산한다.
         f"2>&1 | tee {quoted_trainer_log_path}"
     )
 
-    return _wrap_with_tunnel_mount_trap(
+    return _wrap_attempt_script(
         tunnel_command=tunnel_command,
         mount_script_path=mount_script_path,
-        inner_command=train_command,
+        prepare_command=prepare_command,
+        pipeline_command=train_command,
+        attempt_id=attempt_id,
+        completion_record_dir=completion_record_dir,
         db_tunnel_local_port=db_tunnel_local_port,
         db_tunnel_remote_port=db_tunnel_remote_port,
     )
@@ -475,6 +574,8 @@ def build_remote_campaign_dispatch_command(
     mysql_trainer_password: str,
     trainer_log_base_dir: Path,
     run_id: str,
+    attempt_id: str,
+    completion_record_dir: Path | None,
     db_tunnel_username: str = "db_tunnel",
     db_tunnel_port: int = 22,
     db_tunnel_local_port: int = 3306,
@@ -503,7 +604,13 @@ def build_remote_campaign_dispatch_command(
     `build_trainer_engine()`(`training/db.py`)을 통해 동일한 `trainer` 계정
     MySQL 접속을 요구하므로, 주간 학습 경로와 동일한 db_tunnel MySQL 환경변수
     주입 + `mkdir -p` + tee 트레이너 로그 관례를 재사용한다.
+
+    SPEC-ANALYZER-TRAIN-RECOVERY-001: `attempt_id`·`completion_record_dir`의
+    의미는 `build_remote_dispatch_command()`와 같다. 월간 명령에는 실행 식별자가
+    `--models-root`에 드러나지 않으므로(research R-8) 시도 표식이 유일한 식별
+    수단이다. 캠페인은 활성 경로에 직접 기록하므로 스테이징을 비우지 않는다.
     """
+    marker = _attempt_marker(attempt_id)
     quoted_calendar_code = shlex.quote(calendar_code)
     quoted_cache_dir = shlex.quote(str(cache_dir))
     quoted_active_models_root = shlex.quote(str(active_models_root))
@@ -515,7 +622,7 @@ def build_remote_campaign_dispatch_command(
     quoted_mysql_database = shlex.quote(mysql_database)
     quoted_mysql_trainer_password = shlex.quote(mysql_trainer_password)
     quoted_run_id = shlex.quote(run_id)
-    trainer_log_path = trainer_log_base_dir / f"trainer_{run_id}.log"
+    trainer_log_path = trainer_log_base_dir / f"trainer_{attempt_id}.log"
     quoted_trainer_log_path = shlex.quote(str(trainer_log_path))
     quoted_trainer_log_base_dir = shlex.quote(str(trainer_log_base_dir))
 
@@ -528,7 +635,7 @@ def build_remote_campaign_dispatch_command(
         db_tunnel_remote_port=db_tunnel_remote_port,
     )
     campaign_command = (
-        f"mkdir -p {quoted_trainer_log_base_dir} && "
+        f"{marker}"
         f"MYSQL_HOST=127.0.0.1 MYSQL_PORT={db_tunnel_local_port} "
         f"MYSQL_DATABASE={quoted_mysql_database} "
         f"MYSQL_TRAINER_PASSWORD={quoted_mysql_trainer_password} "
@@ -545,10 +652,13 @@ def build_remote_campaign_dispatch_command(
         f"2>&1 | tee {quoted_trainer_log_path}"
     )
 
-    return _wrap_with_tunnel_mount_trap(
+    return _wrap_attempt_script(
         tunnel_command=tunnel_command,
         mount_script_path=mount_script_path,
-        inner_command=campaign_command,
+        prepare_command=f"mkdir -p {quoted_trainer_log_base_dir}",
+        pipeline_command=campaign_command,
+        attempt_id=attempt_id,
+        completion_record_dir=completion_record_dir,
         db_tunnel_local_port=db_tunnel_local_port,
         db_tunnel_remote_port=db_tunnel_remote_port,
     )

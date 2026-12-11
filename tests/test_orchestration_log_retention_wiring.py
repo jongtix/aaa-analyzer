@@ -26,6 +26,10 @@ from analyzer.orchestration.monthly_dispatch import (
 from analyzer.orchestration.runner import execute_scheduled_training_run
 from analyzer.orchestration.ssh_dispatch import CommandResult
 
+# SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5: trainer 로그 파일 이름은 시도
+# 식별자(`trainer_<run_id>-a<n>.log`)다. sweep이 방금 쓴 파일을 지우지 않도록
+# 호출부는 시도 식별자를 넘긴다(원래 시도 = a1).
+
 
 class _SweepSpy:
     def __init__(self) -> None:
@@ -70,7 +74,7 @@ class TestWeeklyDispatchWiring:
             sleep_fn=lambda _s: None,
         )
 
-        assert spy.calls == ["run-1"]
+        assert spy.calls == ["run-1-a1"]
 
     def test_디스패치_실패에도_sweep이_호출된다(self, tmp_path: Path, spy: _SweepSpy) -> None:
         """DP-1: 트리거는 성공/실패 무관 디스패치 완료 직후."""
@@ -93,7 +97,7 @@ class TestWeeklyDispatchWiring:
         )
 
         assert outcome.success is False
-        assert spy.calls == ["run-fail"]
+        assert spy.calls == ["run-fail-a1"]
 
 
 class TestMonthlyDispatchWiring:
@@ -113,7 +117,7 @@ class TestMonthlyDispatchWiring:
             sleep_fn=lambda _s: None,
         )
 
-        assert spy.calls == ["monthly-run-1"]
+        assert spy.calls == ["monthly-run-1-a1"]
 
     def test_캠페인_실패에도_sweep이_호출된다(self, tmp_path: Path, spy: _SweepSpy) -> None:
         config = _make_config(tmp_path)
@@ -132,4 +136,4 @@ class TestMonthlyDispatchWiring:
                 sleep_fn=lambda _s: None,
             )
 
-        assert spy.calls == ["monthly-run-fail"]
+        assert spy.calls == ["monthly-run-fail-a1"]
