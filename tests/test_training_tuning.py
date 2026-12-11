@@ -12,7 +12,9 @@ from pathlib import Path
 import optuna
 
 from analyzer.training.tuning import (
+    TRAIN_RUN_ID_USER_ATTR,
     create_or_resume_study,
+    optimize_remaining_trials,
     report_fold_and_maybe_prune,
     storage_url_for_combo,
 )
@@ -162,3 +164,85 @@ class TestReportFoldAndMaybePrune:
         assert 1 in completed_fold_indices
         # 완료된 폴드 수가 4 미만이면 도중에 프루닝되어 루프가 중단된 것이다.
         assert len(completed_fold_indices) < 4
+
+
+def _add_finished_trial(
+    study: optuna.Study, state: optuna.trial.TrialState, run_id: str | None
+) -> None:
+    """지정한 상태로 끝난 trial 1개를 study에 직접 추가한다(실행 없이 이력만 만든다)."""
+    user_attrs = {} if run_id is None else {TRAIN_RUN_ID_USER_ATTR: run_id}
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=state,
+            value=0.5 if state == optuna.trial.TrialState.COMPLETE else None,
+            params={"x": 1.0},
+            distributions={"x": optuna.distributions.FloatDistribution(-10, 10)},
+            user_attrs=user_attrs,
+        )
+    )
+
+
+class TestOptimizeRemainingTrials:
+    """REQ-ATR-022: 같은 논리 실행(`TRAIN_RUN_ID`)의 이전 시도가 끝낸 trial을 빼고
+    목표 횟수까지 남은 trial만 실행한다."""
+
+    def test_ac_atr_022_runs_only_remaining_trials_for_this_run(self, tmp_path: Path):
+        # Arrange — 이전 달 실행 100개(표시 있음 60 + 표시 없음 40), 이번 논리 실행의
+        # 이전 시도에서 끝난 37개(COMPLETE 30 + PRUNED 7), RUNNING 1개, FAIL 2개.
+        study = create_or_resume_study(tmp_path, "domestic", 20)
+        for _ in range(60):
+            _add_finished_trial(study, optuna.trial.TrialState.COMPLETE, "run-2026-11")
+        for _ in range(40):
+            _add_finished_trial(study, optuna.trial.TrialState.COMPLETE, None)
+        for _ in range(30):
+            _add_finished_trial(study, optuna.trial.TrialState.COMPLETE, "run-2026-12")
+        for _ in range(7):
+            _add_finished_trial(study, optuna.trial.TrialState.PRUNED, "run-2026-12")
+        running = study.ask()
+        running.set_user_attr(TRAIN_RUN_ID_USER_ATTR, "run-2026-12")
+        for _ in range(2):
+            failed = study.ask()
+            failed.set_user_attr(TRAIN_RUN_ID_USER_ATTR, "run-2026-12")
+            study.tell(failed, state=optuna.trial.TrialState.FAIL)
+        objective_calls: list[int] = []
+
+        def objective(trial: optuna.Trial) -> float:
+            objective_calls.append(trial.number)
+            return trial.suggest_float("x", -10, 10)
+
+        # Act
+        optimize_remaining_trials(study, objective, target_trials=100, run_id="run-2026-12")
+
+        # Assert
+        assert len(objective_calls) == 63
+        new_trials = [t for t in study.get_trials(deepcopy=False) if t.number in objective_calls]
+        assert all(t.user_attrs[TRAIN_RUN_ID_USER_ATTR] == "run-2026-12" for t in new_trials)
+
+    def test_runs_nothing_when_this_run_already_reached_target(self, tmp_path: Path):
+        study = create_or_resume_study(tmp_path, "domestic", 20)
+        for _ in range(5):
+            _add_finished_trial(study, optuna.trial.TrialState.COMPLETE, "run-a")
+        objective_calls: list[int] = []
+
+        def objective(trial: optuna.Trial) -> float:
+            objective_calls.append(trial.number)
+            return trial.suggest_float("x", -10, 10)
+
+        optimize_remaining_trials(study, objective, target_trials=5, run_id="run-a")
+
+        assert objective_calls == []
+
+    def test_without_run_id_runs_full_target_and_leaves_trials_unmarked(self, tmp_path: Path):
+        """`TRAIN_RUN_ID`가 없으면(수동 실행·구버전 NAS) 기존처럼 목표 횟수를 모두 실행한다."""
+        study = create_or_resume_study(tmp_path, "domestic", 20)
+        for _ in range(3):
+            _add_finished_trial(study, optuna.trial.TrialState.COMPLETE, None)
+
+        def objective(trial: optuna.Trial) -> float:
+            return trial.suggest_float("x", -10, 10)
+
+        optimize_remaining_trials(study, objective, target_trials=4, run_id=None)
+
+        trials = study.get_trials(deepcopy=False)
+        assert len(trials) == 7
+        assert all(TRAIN_RUN_ID_USER_ATTR not in t.user_attrs for t in trials)

@@ -26,12 +26,20 @@ plan.md §B 리스크3: Optuna SQLite storage 파일이 여러 (시장, horizon)
 사용해 회피한다.
 """
 
+from collections.abc import Callable
 from pathlib import Path
 
 import optuna
+from optuna.trial import TrialState
 
 _N_WARMUP_STEPS = 2
 """REQ-AT-104: 최소 2개 폴드 완료 이전에는 프루닝을 허용하지 않는다."""
+
+TRAIN_RUN_ID_USER_ATTR = "train_run_id"
+"""REQ-ATR-022: trial이 속한 논리 실행(`TRAIN_RUN_ID`)을 표시하는 trial user attr 키."""
+
+_FINISHED_TRIAL_STATES = (TrialState.COMPLETE, TrialState.PRUNED)
+"""REQ-ATR-022: 남은 횟수 계산에서 '끝난 trial'로 세는 상태. RUNNING(중단)·FAIL은 세지 않는다."""
 
 
 def storage_url_for_combo(storage_dir: Path, market: str, horizon: int) -> str:
@@ -63,6 +71,37 @@ def create_or_resume_study(
         load_if_exists=True,
         pruner=pruner,
     )
+
+
+def optimize_remaining_trials(
+    study: optuna.Study,
+    objective: Callable[[optuna.Trial], float],
+    target_trials: int,
+    run_id: str | None,
+) -> None:
+    """목표 횟수 중 이 논리 실행이 아직 끝내지 못한 trial만 실행한다(REQ-ATR-022).
+
+    `run_id`가 있으면 새 trial마다 그 값을 user attr로 표시하고, 같은 표시가 있고
+    COMPLETE·PRUNED로 끝난 trial 수를 목표에서 뺀다. 표시가 없거나 다른 trial(이전
+    달 실행 등)과 RUNNING·FAIL trial은 세지 않는다. `run_id`가 없으면(수동 실행,
+    구버전 NAS) 기존처럼 목표 횟수를 모두 실행한다. `best_params`는 여전히 study
+    전체에서 고른다(spec.md §5).
+    """
+    if run_id is None:
+        study.optimize(objective, n_trials=target_trials)
+        return
+
+    finished = sum(
+        1
+        for trial in study.get_trials(deepcopy=False, states=_FINISHED_TRIAL_STATES)
+        if trial.user_attrs.get(TRAIN_RUN_ID_USER_ATTR) == run_id
+    )
+
+    def marked_objective(trial: optuna.Trial) -> float:
+        trial.set_user_attr(TRAIN_RUN_ID_USER_ATTR, run_id)
+        return objective(trial)
+
+    study.optimize(marked_objective, n_trials=max(0, target_trials - finished))
 
 
 def report_fold_and_maybe_prune(trial: optuna.Trial, fold_index: int, fold_metric: float) -> None:
