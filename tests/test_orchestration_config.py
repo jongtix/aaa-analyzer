@@ -311,3 +311,24 @@ class TestRunRecordDirConfig:
         monkeypatch.setenv("TRAIN_AUTOMATION_RUN_RECORD_DIR", "")
 
         assert get_automation_config().run_record_dir is None
+
+
+class TestCompletionRecordDirConfig:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-004: 완료 기록을 쓸 맥북 쪽
+    디렉터리. 위치는 운영자 확인(plan.md §C-5) 전이라 선택 항목이다."""
+
+    def test_completion_record_dir_defaults_to_none(self, monkeypatch: pytest.MonkeyPatch):
+        _set_required_env(monkeypatch)
+        monkeypatch.delenv("TRAIN_AUTOMATION_COMPLETION_RECORD_DIR", raising=False)
+
+        assert get_automation_config().completion_record_dir is None
+
+    def test_completion_record_dir_reads_configured_value(self, monkeypatch: pytest.MonkeyPatch):
+        _set_required_env(monkeypatch)
+        monkeypatch.setenv(
+            "TRAIN_AUTOMATION_COMPLETION_RECORD_DIR", "/Users/mac/aaa/mnt/HDD_1/train-completion"
+        )
+
+        assert get_automation_config().completion_record_dir == Path(
+            "/Users/mac/aaa/mnt/HDD_1/train-completion"
+        )

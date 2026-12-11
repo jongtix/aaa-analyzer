@@ -22,7 +22,9 @@ from analyzer.orchestration.ssh_dispatch import (
     SshKeyPermissionError,
     build_remote_campaign_dispatch_command,
     build_remote_dispatch_command,
+    completion_record_path,
     connect_with_retry,
+    parse_completion_record,
     promote_staging_to_active,
     validate_private_key_permissions,
 )
@@ -236,127 +238,135 @@ class TestConnectWithRetry:
         assert sleeps == [10] * 5  # 마지막 실패 시도 뒤에는 대기하지 않는다
 
 
+def _script(command: str) -> str:
+    """REQ-ATR-004: 원격 명령은 `/bin/bash -c <스크립트>` 한 덩어리다. 로그인
+    셸(zsh)이 인용을 벗긴 뒤 bash가 받는 스크립트 본문을 돌려준다 — 보간 값의
+    인용 검사는 이 본문을 대상으로 한다."""
+    argv = shlex.split(command)
+    assert argv[:2] == ["/bin/bash", "-c"]
+    assert len(argv) == 3
+    return argv[2]
+
+
+def _dispatch_kwargs(**overrides: object) -> dict:
+    """주간 학습 명령 기본 인자. 스테이징 경로는 논리 실행 식별자로 끝나야
+    한다(design.md §5 `staging/<run_id>`)."""
+    run_id = str(overrides.pop("run_id", "run-1"))
+    kwargs: dict = dict(
+        staging_models_root=Path(f"/staging/{run_id}"),
+        calendar_code="KRX",
+        cache_dir=Path("/cache"),
+        data_as_of=date(2026, 8, 11),
+        feature_code_version="v1",
+        db_tunnel_host="nas-host",
+        db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
+        mount_script_path=Path("/mount.sh"),
+        python_executable_path=Path("/python"),
+        mysql_database="aaa",
+        mysql_trainer_password="trainer-secret",
+        trainer_log_base_dir=Path("/logs/analyzer"),
+        run_id=run_id,
+        attempt_id=f"{run_id}-a1",
+        completion_record_dir=None,
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _campaign_kwargs(**overrides: object) -> dict:
+    run_id = str(overrides.pop("run_id", "run-campaign-1"))
+    kwargs: dict = dict(
+        active_models_root=Path("/active/models"),
+        calendar_code="KRX",
+        cache_dir=Path("/cache"),
+        data_as_of=date(2026, 9, 1),
+        feature_code_version="v1",
+        optuna_storage_dir=Path("/optuna/monthly"),
+        summary_report_path=Path("/reports/summary.json"),
+        n_trials=100,
+        db_tunnel_host="nas-host",
+        db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
+        mount_script_path=Path("/mount.sh"),
+        python_executable_path=Path("/python"),
+        mysql_database="aaa",
+        mysql_trainer_password="trainer-secret",
+        trainer_log_base_dir=Path("/logs/analyzer"),
+        run_id=run_id,
+        attempt_id=f"{run_id}-a1",
+        completion_record_dir=None,
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
 class TestBuildRemoteDispatchCommand:
     """REQ-ATA-030/031: MySQL 터널 수립 → TRAIN-001 CLI 원격 호출(스테이징 경로) →
     터널 해제(trap)까지 단일 원격 셸 스크립트로 구성한다."""
 
     def test_includes_db_tunnel_ssh_command(self):
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-1",
-            db_tunnel_username="db_tunnel",
-            db_tunnel_local_port=3306,
-            db_tunnel_remote_port=3306,
+            **_dispatch_kwargs(
+                db_tunnel_username="db_tunnel",
+                db_tunnel_local_port=3306,
+                db_tunnel_remote_port=3306,
+            )
         )
 
-        assert "db_tunnel@nas-host" in command
-        assert "-L 3306:127.0.0.1:3306" in command
-        assert "/run/secrets/db_tunnel_key" in command
-        assert "-p 22" in command  # 미지정 시 기본값 22
+        script = _script(command)
+        assert "db_tunnel@nas-host" in script
+        assert "-L 3306:127.0.0.1:3306" in script
+        assert "/run/secrets/db_tunnel_key" in script
+        assert "-p 22" in script  # 미지정 시 기본값 22
 
     def test_db_tunnel_port_uses_configured_value(self):
         """Stage 2 실측 검증(2026-08-13)에서 발견 — db_tunnel_port는 -L 포워딩
         포트(db_tunnel_local_port/remote_port)와 별개로, 터널 SSH 접속 자체의
         포트여야 한다(나스가 비표준 포트를 쓰는 경우 필수)."""
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-2",
-            db_tunnel_port=55522,
-            db_tunnel_local_port=3306,
-            db_tunnel_remote_port=3306,
+            **_dispatch_kwargs(
+                run_id="run-2",
+                db_tunnel_port=55522,
+                db_tunnel_local_port=3306,
+                db_tunnel_remote_port=3306,
+            )
         )
 
-        assert "-p 55522" in command
-        assert "-L 3306:127.0.0.1:3306" in command  # 포워딩 포트는 그대로 별개 유지
+        script = _script(command)
+        assert "-p 55522" in script
+        assert "-L 3306:127.0.0.1:3306" in script  # 포워딩 포트는 그대로 별개 유지
 
     def test_does_not_use_strict_host_key_checking_no_for_dispatch(self):
         """REQ-ATA-022 준수 — db_tunnel 터널 SSH 명령도 StrictHostKeyChecking=no를 쓰지 않는다."""
-        command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-3",
-        )
+        command = build_remote_dispatch_command(**_dispatch_kwargs(run_id="run-3"))
 
         assert "StrictHostKeyChecking=no" not in command
 
     def test_includes_training_cli_with_staging_models_root(self):
         """plan.md §B.5(D6): --models-root는 활성 경로가 아니라 스테이징 경로여야 한다."""
-        command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-4",
-        )
+        command = build_remote_dispatch_command(**_dispatch_kwargs(run_id="run-4"))
 
-        assert "python -m analyzer.training.train" in command
-        assert "--models-root /staging/run-1" in command
-        assert "--calendar-code KRX" in command
-        assert "--cache-dir /cache" in command
-        assert "--data-as-of 2026-08-11" in command
-        assert "--feature-code-version v1" in command
+        script = _script(command)
+        assert "python -m analyzer.training.train" in script
+        assert "--models-root /staging/run-4" in script
+        assert "--calendar-code KRX" in script
+        assert "--cache-dir /cache" in script
+        assert "--data-as-of 2026-08-11" in script
+        assert "--feature-code-version v1" in script
 
     def test_uses_configured_python_executable_path_not_bare_python(self):
         """수동 실행 실측(2026-08-13) — 원격 비대화형 셸 PATH엔 `python`이 없고
         (`python3`만 존재), `python3`도 analyzer 패키지가 없는 시스템 파이썬을
         가리켜 종료코드 127로 실패한다. venv python 절대경로를 그대로 써야 한다."""
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/Users/mac/aaa/aaa-analyzer/.venv/bin/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-5",
+            **_dispatch_kwargs(
+                run_id="run-5",
+                python_executable_path=Path("/Users/mac/aaa/aaa-analyzer/.venv/bin/python"),
+            )
         )
 
-        assert "/Users/mac/aaa/aaa-analyzer/.venv/bin/python -m analyzer.training.train" in command
+        assert "/Users/mac/aaa/aaa-analyzer/.venv/bin/python -m analyzer.training.train" in _script(
+            command
+        )
 
     def test_injects_mysql_env_vars_required_by_train_db_config(self):
         """수동 실행 실측(2026-08-13) — training/db.py get_trainer_db_config()가
@@ -364,110 +374,54 @@ class TestBuildRemoteDispatchCommand:
         셸에 없어 MissingConfigError로 즉시 실패했다. MYSQL_HOST/PORT는
         컨테이너 자신의 값이 아니라 db_tunnel 로컬 포워딩으로 고정한다."""
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-6",
-            db_tunnel_local_port=13306,
+            **_dispatch_kwargs(run_id="run-6", db_tunnel_local_port=13306)
         )
 
-        assert "MYSQL_HOST=127.0.0.1 MYSQL_PORT=13306" in command
-        assert "MYSQL_DATABASE=aaa" in command
-        assert "MYSQL_TRAINER_PASSWORD=trainer-secret" in command
+        script = _script(command)
+        assert "MYSQL_HOST=127.0.0.1 MYSQL_PORT=13306" in script
+        assert "MYSQL_DATABASE=aaa" in script
+        assert "MYSQL_TRAINER_PASSWORD=trainer-secret" in script
         assert (
             "MYSQL_TRAINER_PASSWORD=trainer-secret TRAIN_RUN_ID=run-6 "
             "/python -m analyzer.training.train"
-        ) in command
+        ) in script
 
     def test_mysql_trainer_password_is_shlex_quoted(self):
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="pass with spaces",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-7",
+            **_dispatch_kwargs(run_id="run-7", mysql_trainer_password="pass with spaces")
         )
 
-        assert "MYSQL_TRAINER_PASSWORD='pass with spaces'" in command
+        assert "MYSQL_TRAINER_PASSWORD='pass with spaces'" in _script(command)
 
     def test_python_executable_path_is_shlex_quoted(self):
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/custom/venv bin/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-8",
+            **_dispatch_kwargs(
+                run_id="run-8", python_executable_path=Path("/custom/venv bin/python")
+            )
         )
 
-        assert "'/custom/venv bin/python' -m analyzer.training.train" in command
+        assert "'/custom/venv bin/python' -m analyzer.training.train" in _script(command)
 
     def test_tears_down_tunnel_on_exit_regardless_of_training_outcome(self):
         """REQ-ATA-032: 학습 실행 종료 시(성공·실패 무관) 터널을 해제한다 —
         `trap ... EXIT`로 원격 스크립트 자체 종료 경로에서 항상 정리되도록 구성한다."""
-        command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-9",
-        )
+        command = build_remote_dispatch_command(**_dispatch_kwargs(run_id="run-9"))
 
-        assert "trap" in command
-        assert "EXIT" in command
+        assert "trap 'kill $TUNNEL_PID 2>/dev/null' EXIT" in _script(command)
 
     def test_propagates_training_script_exit_code(self):
         """학습 스크립트의 실제 종료코드가 최종 exec_command 종료코드로 전달되어야
-        한다(REQ-ATA-050 — 종료코드가 1차 완료 감지 근거)."""
-        command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-10",
-        )
+        한다(REQ-ATA-050). REQ-ATR-004: 기록용 명령이 `$?`를 덮어쓰지 않도록
+        파이프라인 상태를 저장한 값에서 `pipefail` 규칙으로 다시 계산해 낸다."""
+        command = build_remote_dispatch_command(**_dispatch_kwargs(run_id="run-10"))
 
-        assert command.rstrip().endswith("exit $?") or "exit $TRAIN_EXIT_CODE" in command
+        assert (
+            _script(command)
+            .rstrip()
+            .endswith(
+                'rc=0; for s in "${st[@]}"; do if [ "$s" -ne 0 ]; then rc=$s; fi; done; exit $rc'
+            )
+        )
 
     def test_shell_metacharacters_in_interpolated_values_are_safely_quoted(self):
         """F1: 원격 셸 명령 조립 시 각 값은 shlex.quote로 이스케이프되어야 한다 —
@@ -475,229 +429,114 @@ class TestBuildRemoteDispatchCommand:
         malicious_calendar_code = "KRX; touch /tmp/pwned"
 
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code=malicious_calendar_code,
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-11",
+            **_dispatch_kwargs(run_id="run-11", calendar_code=malicious_calendar_code)
         )
 
         # 이스케이프되지 않은 형태(따옴표 없이 노출)로는 존재하지 않아야 한다 —
         # shlex.quote로 감싸져 셸이 하나의 인자로만 해석해야 한다.
-        assert f"--calendar-code {malicious_calendar_code} " not in command
-        assert shlex.quote(malicious_calendar_code) in command
+        script = _script(command)
+        assert f"--calendar-code {malicious_calendar_code} " not in script
+        assert shlex.quote(malicious_calendar_code) in script
 
     def test_all_interpolated_values_pass_through_shlex_quote(self):
         """공백을 포함한 모든 보간 값이 안전하게 인용되어 하나의 토큰으로
         유지되어야 한다 — cache_dir, staging_models_root 등."""
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run 1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache dir"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db tunnel key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-12",
+            **_dispatch_kwargs(
+                run_id="run 1",
+                attempt_id="run-12-a1",
+                cache_dir=Path("/cache dir"),
+                db_tunnel_key_path=Path("/run/secrets/db tunnel key"),
+            )
         )
 
-        assert shlex.quote("/staging/run 1") in command
-        assert shlex.quote("/cache dir") in command
-        assert shlex.quote("/run/secrets/db tunnel key") in command
+        script = _script(command)
+        assert shlex.quote("/staging/run 1") in script
+        assert shlex.quote("/cache dir") in script
+        assert shlex.quote("/run/secrets/db tunnel key") in script
 
-    def test_mount_script_gates_training_cli_via_and(self):
+    def test_mount_script_gates_training_cli(self):
         """마운트 실패 시 학습 CLI가 실행되지 않아야 한다 — 스테이징 경로가
         SMB 마운트포인트 하위이므로 마운트 미완료 상태에서 쓰기가 진행되면
-        안 된다."""
+        안 된다. REQ-ATR-004: 마운트 단계가 실패하면 파이프라인 전에 그 종료값으로
+        끝나므로 완료 기록도 쓰지 않는다(design.md §1.1)."""
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/custom/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-13",
+            **_dispatch_kwargs(run_id="run-13", mount_script_path=Path("/custom/mount.sh"))
         )
 
-        # F3: mount 게이트 다음에 mkdir -p(트레이너 로그 디렉터리 생성)가
-        # 끼어들며, 그 뒤로 학습 CLI가 이어진다 — 게이트 자체(마운트 실패 시
-        # 학습 CLI 미실행)는 변하지 않는다.
-        assert "/custom/mount.sh && mkdir -p " in command
-        assert "&& MYSQL_HOST=127.0.0.1" in command
-        assert "/python -m analyzer.training.train" in command
+        script = _script(command)
+        assert "/custom/mount.sh && mkdir -p " in script
+        gate_exit = script.index("|| exit $?; ")
+        assert script.index("/custom/mount.sh &&") < gate_exit
+        assert gate_exit < script.index("MYSQL_HOST=127.0.0.1")
+        assert gate_exit < script.index("/python -m analyzer.training.train")
 
     def test_mount_script_path_is_shlex_quoted(self):
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/custom/mount script.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-14",
+            **_dispatch_kwargs(run_id="run-14", mount_script_path=Path("/custom/mount script.sh"))
         )
 
-        assert shlex.quote("/custom/mount script.sh") in command
+        assert shlex.quote("/custom/mount script.sh") in _script(command)
 
-    def test_includes_trainer_file_redirection_with_run_id_filename(self):
-        """AC-ATO-005/REQ-ATO-004/005: 트레이너 파일은 `trainer_<run_id>.log`
-        이름으로 `trainer_log_base_dir` 아래 원문 stdout/stderr 전체를 기록한다."""
+    def test_includes_trainer_file_redirection_with_attempt_id_filename(self):
+        """AC-ATO-005/REQ-ATO-004/005 + REQ-ATR-004(design.md §5): 트레이너
+        파일은 시도 식별자 이름(`trainer_<attempt_id>.log`)으로 기록한다 —
+        재시도가 이전 시도의 로그를 덮어쓰지 않는다."""
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-abc123",
+            **_dispatch_kwargs(run_id="run-abc123", attempt_id="run-abc123-a3")
         )
 
-        expected_path = shlex.quote("/logs/analyzer/trainer_run-abc123.log")
-        assert f"2>&1 | tee {expected_path}" in command
+        expected_path = shlex.quote("/logs/analyzer/trainer_run-abc123-a3.log")
+        assert f"2>&1 | tee {expected_path}" in _script(command)
 
     def test_trainer_file_redirection_starts_after_mount_gate(self):
         """AC-ATO-018(REQ-ATO-008): 트레이너 파일 리다이렉션(tee)은 마운트
-        확인 명령의 `&&` 이후에 위치해야 한다 — 마운트 실패 시 리다이렉션이
+        확인 명령 이후에 위치해야 한다 — 마운트 실패 시 리다이렉션이
         시도되지 않아야 한다."""
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/custom/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-15",
+            **_dispatch_kwargs(run_id="run-15", mount_script_path=Path("/custom/mount.sh"))
         )
 
-        mount_gate_index = command.index("/custom/mount.sh &&")
-        tee_index = command.index("| tee ")
-        assert mount_gate_index < tee_index
+        script = _script(command)
+        assert script.index("/custom/mount.sh &&") < script.index("| tee ")
 
     def test_trainer_log_base_dir_is_shlex_quoted(self):
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs dir/analyzer"),
-            run_id="run-16",
+            **_dispatch_kwargs(run_id="run-16", trainer_log_base_dir=Path("/logs dir/analyzer"))
         )
 
-        assert shlex.quote("/logs dir/analyzer/trainer_run-16.log") in command
+        assert shlex.quote("/logs dir/analyzer/trainer_run-16-a1.log") in _script(command)
 
     def test_trainer_log_directory_is_mkdir_p_before_tee(self):
         """F3(REQ-ATO-004/005): `promote_staging_to_active()`의 `mkdir -p`
         관례와 동일하게, 트레이너 로그 디렉터리도 `tee` 전에 생성돼야 한다 —
         디렉터리가 없으면 tee가 실패해 트레이너 파일이 기록되지 않는다."""
-        command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-17",
-        )
+        command = build_remote_dispatch_command(**_dispatch_kwargs(run_id="run-17"))
 
+        script = _script(command)
         expected_mkdir = f"mkdir -p {shlex.quote('/logs/analyzer')}"
-        assert expected_mkdir in command
-        mkdir_index = command.index(expected_mkdir)
-        tee_index = command.index("| tee ")
-        assert mkdir_index < tee_index
+        assert expected_mkdir in script
+        assert script.index(expected_mkdir) < script.index("| tee ")
 
     def test_includes_train_run_id_env_var(self):
         """AC-ATO-008(REQ-ATO-012/013): NAS에서 발급된 run_id가 원격 CLI로
         TRAIN_RUN_ID env var로 전달되어야 한다."""
-        command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-xyz789",
-        )
+        command = build_remote_dispatch_command(**_dispatch_kwargs(run_id="run-xyz789"))
 
-        assert "TRAIN_RUN_ID=run-xyz789" in command
+        assert "TRAIN_RUN_ID=run-xyz789" in _script(command)
 
     def test_train_run_id_is_shlex_quoted(self):
         """REQ-ATO-014: run_id 전파는 기존 안전한 셸 조립 관례(shlex.quote)를
-        그대로 따라야 한다 — 값에 셸 메타문자가 포함돼도 안전하게 전달된다."""
-        malicious_run_id = "run; touch /tmp/pwned"
+        그대로 따라야 한다 — 값에 셸 메타문자가 포함돼도 안전하게 전달된다.
+        (스테이징이 `staging/<run_id>` 한 단계이므로 경로 구분자는 넣지 않는다.)"""
+        malicious_run_id = "run; touch pwned"
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id=malicious_run_id,
+            **_dispatch_kwargs(run_id=malicious_run_id, attempt_id="run-safe-a1")
         )
 
-        assert shlex.quote(malicious_run_id) in command
-        assert f"TRAIN_RUN_ID={malicious_run_id} " not in command
+        script = _script(command)
+        assert shlex.quote(malicious_run_id) in script
+        assert f"TRAIN_RUN_ID={malicious_run_id} " not in script
 
 
 class TestBuildRemoteDispatchCommandParamsFromActiveMeta:
@@ -705,21 +544,7 @@ class TestBuildRemoteDispatchCommandParamsFromActiveMeta:
     additive로 전달한다 — 기존 함수 시그니처/동작은 무수정(§D M3 허용 예외)."""
 
     def _base_kwargs(self) -> dict:
-        return dict(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-1",
-        )
+        return _dispatch_kwargs(run_id="run-1")
 
     def test_flag_absent_preserves_existing_command_unchanged(self):
         """미지정 시(기본값 None) 기존 동작과 동일 — 하위 호환."""
@@ -736,7 +561,7 @@ class TestBuildRemoteDispatchCommandParamsFromActiveMeta:
             **self._base_kwargs(), params_from_active_meta=Path("/models/active")
         )
 
-        assert "--params-from-active-meta /models/active" in command
+        assert "--params-from-active-meta /models/active" in _script(command)
 
     def test_flag_value_is_shell_quoted(self):
         malicious_path = Path("/models/active; touch /tmp/pwned")
@@ -744,120 +569,151 @@ class TestBuildRemoteDispatchCommandParamsFromActiveMeta:
             **self._base_kwargs(), params_from_active_meta=malicious_path
         )
 
-        assert shlex.quote(str(malicious_path)) in command
-        assert f"--params-from-active-meta {malicious_path} " not in command
+        script = _script(command)
+        assert shlex.quote(str(malicious_path)) in script
+        assert f"--params-from-active-meta {malicious_path} " not in script
 
 
-class TestBuildRemoteDispatchCommandByteIdenticalRegression:
-    """AC-ATT-006(REQ-ATT-005): 골격(터널+마운트+trap+tee) 추출 리팩터 전후로
-    `build_remote_dispatch_command()`의 출력이 바이트 단위로 동일해야 한다.
+class TestBuildRemoteDispatchCommandGolden:
+    """REQ-ATR-004/005(design.md §1.1·§5): 조립 결과 전체를 고정한다.
 
-    골든 마스터 문자열은 리팩터 착수 전(공유 헬퍼 추출 이전) 동일 인자로
-    실제 호출해 캡처한 결과다 — 리팩터 후 동일 인자로 재호출한 결과를 그
-    캡처 값과 문자열 비교한다(회귀 가드, M3 요구사항 verbatim)."""
+    AC-ATT-006의 바이트 동일성 골든(구현 전 `6df06c9` 조립 결과)은 이 SPEC이
+    명령 형태를 의도적으로 바꾸므로 새 골든으로 대체한다. 구현 전 명령과의
+    동작 동등성(채널 유지 시 셸 종료값 동일)은 `test_orchestration_remote_shell.py`가
+    실제 셸로 실행해 검증한다(AC-ATR-004)."""
 
-    def test_byte_identical_to_pre_refactor_golden_output(self):
-        golden = (
+    def test_golden_with_completion_record(self):
+        script = (
             "set -o pipefail; "
             "ssh -f -N -o BatchMode=yes -o ExitOnForwardFailure=yes "
             "-i /run/secrets/db_tunnel_key -p 22 -L 3306:127.0.0.1:3306 "
             "db_tunnel@nas-host; "
             "TUNNEL_PID=$(pgrep -f '3306:127.0.0.1:3306'); "
             "trap 'kill $TUNNEL_PID 2>/dev/null' EXIT; "
-            "/mount.sh && mkdir -p /logs/analyzer && "
+            "trap '' PIPE; "
+            "/mount.sh && mkdir -p /logs/analyzer && rm -rf /staging/run-golden || exit $?; "
+            "TRAIN_ATTEMPT_ID=run-golden-a1 "
             "MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_DATABASE=aaa "
             "MYSQL_TRAINER_PASSWORD=trainer-secret TRAIN_RUN_ID=run-golden "
             "/python -m analyzer.training.train --calendar-code KRX "
-            "--cache-dir /cache --models-root /staging/run-1 "
+            "--cache-dir /cache --models-root /staging/run-golden "
             "--data-as-of 2026-08-11 --feature-code-version v1 "
-            "2>&1 | tee /logs/analyzer/trainer_run-golden.log; exit $?"
+            "2>&1 | tee /logs/analyzer/trainer_run-golden-a1.log; "
+            'st=("${PIPESTATUS[@]}"); '
+            "mkdir -p /done && printf '%s\\n' \"${st[0]}\" > /done/.run-golden-a1.exit.tmp "
+            "&& mv -f /done/.run-golden-a1.exit.tmp /done/run-golden-a1.exit; "
+            'rc=0; for s in "${st[@]}"; do if [ "$s" -ne 0 ]; then rc=$s; fi; done; '
+            "exit $rc"
         )
 
         command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-golden",
+            **_dispatch_kwargs(run_id="run-golden", completion_record_dir=Path("/done"))
         )
 
-        assert command == golden
+        assert command == f"/bin/bash -c {shlex.quote(script)}"
 
-    def test_byte_identical_to_pre_refactor_golden_output_with_params_from_active_meta(self):
-        golden = (
-            "set -o pipefail; "
-            "ssh -f -N -o BatchMode=yes -o ExitOnForwardFailure=yes "
-            "-i /run/secrets/db_tunnel_key -p 22 -L 3306:127.0.0.1:3306 "
-            "db_tunnel@nas-host; "
-            "TUNNEL_PID=$(pgrep -f '3306:127.0.0.1:3306'); "
-            "trap 'kill $TUNNEL_PID 2>/dev/null' EXIT; "
-            "/mount.sh && mkdir -p /logs/analyzer && "
-            "MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_DATABASE=aaa "
-            "MYSQL_TRAINER_PASSWORD=trainer-secret TRAIN_RUN_ID=run-golden2 "
-            "/python -m analyzer.training.train --calendar-code KRX "
-            "--cache-dir /cache --models-root /staging/run-1 "
-            "--data-as-of 2026-08-11 --feature-code-version v1 "
-            "--params-from-active-meta /models/active "
-            "2>&1 | tee /logs/analyzer/trainer_run-golden2.log; exit $?"
+
+class TestRemoteAttemptCommandShape:
+    """REQ-ATR-004/005, design.md §1.1·§5: 원격 학습·캠페인 명령 공통 골격."""
+
+    @pytest.fixture(params=["train", "campaign"])
+    def build(self, request: pytest.FixtureRequest) -> Callable[..., str]:
+        def _build(**overrides: object) -> str:
+            if request.param == "train":
+                return build_remote_dispatch_command(**_dispatch_kwargs(**overrides))
+            return build_remote_campaign_dispatch_command(**_campaign_kwargs(**overrides))
+
+        return _build
+
+    def test_whole_command_is_one_bash_c_invocation(self, build: Callable[..., str]):
+        """맥북 로그인 셸(zsh)에는 `PIPESTATUS`가 없으므로 해석 셸을 bash로 고정한다."""
+        argv = shlex.split(build())
+
+        assert argv[:2] == ["/bin/bash", "-c"]
+        assert len(argv) == 3
+
+    def test_ignores_sigpipe_after_tunnel_and_before_pipeline(self, build: Callable[..., str]):
+        """채널이 끊겨도 `tee`가 SIGPIPE로 죽지 않아 학습 프로세스의 출력 파이프가
+        살아 있게 한다 — 그래야 학습 프로세스가 자기 종료코드로 끝난다."""
+        script = _script(build())
+
+        assert script.index("db_tunnel@nas-host") < script.index("trap '' PIPE; ")
+        assert script.index("trap '' PIPE; ") < script.index("| tee ")
+
+    def test_saves_pipestatus_in_the_statement_right_after_the_pipeline(
+        self, build: Callable[..., str]
+    ):
+        script = _script(build(run_id="run-7"))
+
+        assert '/trainer_run-7-a1.log; st=("${PIPESTATUS[@]}"); ' in script
+
+    def test_completion_record_is_first_pipeline_status_written_atomically(
+        self, build: Callable[..., str]
+    ):
+        """완료 기록은 `tee`가 아니라 파이프라인 첫 요소(학습·캠페인 프로세스)의
+        종료코드이며, 임시 이름으로 쓴 뒤 이름을 바꾼다."""
+        script = _script(build(run_id="run-8", completion_record_dir=Path("/done dir")))
+
+        record_write = (
+            f"mkdir -p {shlex.quote('/done dir')} && "
+            f"printf '%s\\n' \"${{st[0]}}\" > {shlex.quote('/done dir/.run-8-a1.exit.tmp')} "
+            f"&& mv -f {shlex.quote('/done dir/.run-8-a1.exit.tmp')} "
+            f"{shlex.quote('/done dir/run-8-a1.exit')}; "
         )
+        assert record_write in script
+        assert script.index('st=("${PIPESTATUS[@]}")') < script.index(record_write)
+        assert script.index(record_write) < script.index("rc=0; ")
 
-        command = build_remote_dispatch_command(
-            staging_models_root=Path("/staging/run-1"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 8, 11),
-            feature_code_version="v1",
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-golden2",
-            params_from_active_meta=Path("/models/active"),
-        )
+    def test_no_completion_record_without_configured_directory(self, build: Callable[..., str]):
+        script = _script(build(completion_record_dir=None))
 
-        assert command == golden
+        assert "${st[0]}" not in script
+        assert ".exit" not in script
 
-    def test_existing_test_suite_still_covers_full_behavior(self):
-        """이 클래스는 리팩터 전후 바이트 동일성만 고정한다 — 기존
-        `TestBuildRemoteDispatchCommand`/`TestBuildRemoteDispatchCommandParamsFromActiveMeta`
-        스위트(F1~F3, REQ-ATA/ATO 계열) 자체는 무수정으로 함께 통과해야
-        한다(AC-ATT-006 "기존 단위 테스트가 무수정으로 통과해야 한다")."""
-        assert True
+    def test_attempt_marker_leads_the_cli_environment(self, build: Callable[..., str]):
+        """design.md §5 시도 표식: 원격 셸의 인자에 남아 단절 뒤에도 시도를 식별한다."""
+        script = _script(build(run_id="run-9", attempt_id="run-9-a2"))
+
+        assert "|| exit $?; TRAIN_ATTEMPT_ID=run-9-a2 MYSQL_HOST=127.0.0.1 " in script
+
+    def test_rejects_attempt_id_unsafe_for_the_pgrep_marker(self, build: Callable[..., str]):
+        with pytest.raises(ValueError):
+            build(attempt_id="run-9 a2")
+        with pytest.raises(ValueError):
+            build(attempt_id="run.9-a2")
+
+
+class TestWeeklyStagingReset:
+    """design.md §5: 주간 스테이징은 논리 실행 단위(`staging/<run_id>`)이고,
+    시도가 시작하기 직전에 비운다 — 재시도가 실패한 시도의 산출물 위에 쓰지 않는다."""
+
+    def test_empties_logical_run_staging_after_mount_gate_before_cli(self):
+        script = _script(build_remote_dispatch_command(**_dispatch_kwargs(run_id="run-20")))
+
+        reset = "rm -rf /staging/run-20 || exit $?; "
+        assert reset in script
+        assert script.index("/mount.sh && ") < script.index(reset)
+        assert script.index(reset) < script.index("-m analyzer.training.train")
+
+    def test_refuses_staging_path_not_named_after_run_id(self):
+        """스테이징 루트 자체를 비우는 사고를 막는다 — 경로 마지막 요소가
+        논리 실행 식별자가 아니면 조립을 거부한다."""
+        with pytest.raises(ValueError):
+            build_remote_dispatch_command(
+                **_dispatch_kwargs(run_id="run-21", staging_models_root=Path("/staging"))
+            )
+
+    def test_campaign_does_not_touch_staging(self):
+        script = _script(build_remote_campaign_dispatch_command(**_campaign_kwargs()))
+
+        assert "rm -rf" not in script
 
 
 class TestBuildRemoteCampaignDispatchCommand:
     """REQ-ATT-006/007/009: 월간 원격 캠페인 CLI 디스패치 명령 조립."""
 
     def _base_kwargs(self) -> dict:
-        return dict(
-            active_models_root=Path("/active/models"),
-            calendar_code="KRX",
-            cache_dir=Path("/cache"),
-            data_as_of=date(2026, 9, 1),
-            feature_code_version="v1",
-            optuna_storage_dir=Path("/optuna/monthly"),
-            summary_report_path=Path("/reports/summary.json"),
-            n_trials=100,
-            db_tunnel_host="nas-host",
-            db_tunnel_key_path=Path("/run/secrets/db_tunnel_key"),
-            mount_script_path=Path("/mount.sh"),
-            python_executable_path=Path("/python"),
-            mysql_database="aaa",
-            mysql_trainer_password="trainer-secret",
-            trainer_log_base_dir=Path("/logs/analyzer"),
-            run_id="run-campaign-1",
-        )
+        return _campaign_kwargs()
 
     def test_ac_att_007_invokes_campaign_module_not_train_module(self):
         command = build_remote_campaign_dispatch_command(**self._base_kwargs())
@@ -902,12 +758,12 @@ class TestBuildRemoteCampaignDispatchCommand:
         """REQ-ATT-005: 주간 학습 디스패치와 동일한 터널+마운트+trap 골격을
         재사용한다 — db_tunnel SSH 명령, TUNNEL_PID 캡처, trap 기반 정리,
         mount_script_path 게이트가 모두 포함된다."""
-        command = build_remote_campaign_dispatch_command(**self._base_kwargs())
+        script = _script(build_remote_campaign_dispatch_command(**self._base_kwargs()))
 
-        assert "db_tunnel@nas-host" in command
-        assert "trap 'kill $TUNNEL_PID 2>/dev/null' EXIT" in command
-        assert "/mount.sh && " in command
-        assert command.rstrip().endswith("exit $?")
+        assert "db_tunnel@nas-host" in script
+        assert "trap 'kill $TUNNEL_PID 2>/dev/null' EXIT" in script
+        assert "/mount.sh && " in script
+        assert script.rstrip().endswith("exit $rc")
 
     def test_injects_mysql_env_vars_required_by_trainer_db_config(self):
         """캠페인도 `build_trainer_engine()`을 통해 동일 `trainer` 계정
@@ -931,16 +787,40 @@ class TestBuildRemoteCampaignDispatchCommand:
         kwargs["active_models_root"] = Path("/active models/with space")
         command = build_remote_campaign_dispatch_command(**kwargs)
 
-        assert shlex.quote("/active models/with space") in command
+        assert shlex.quote("/active models/with space") in _script(command)
 
     def test_optuna_storage_dir_and_summary_report_path_are_shlex_quoted(self):
         kwargs = self._base_kwargs()
         kwargs["optuna_storage_dir"] = Path("/optuna dir")
         kwargs["summary_report_path"] = Path("/reports dir/summary.json")
-        command = build_remote_campaign_dispatch_command(**kwargs)
+        script = _script(build_remote_campaign_dispatch_command(**kwargs))
 
-        assert shlex.quote("/optuna dir") in command
-        assert shlex.quote("/reports dir/summary.json") in command
+        assert shlex.quote("/optuna dir") in script
+        assert shlex.quote("/reports dir/summary.json") in script
+
+    def test_marks_attempt_and_logs_per_attempt(self):
+        """R-8: 월간 명령에는 실행 식별자가 `--models-root`에 드러나지 않으므로
+        시도 표식이 유일한 식별 수단이다(design.md §5)."""
+        script = _script(
+            build_remote_campaign_dispatch_command(
+                **_campaign_kwargs(run_id="m-run", attempt_id="m-run-a2")
+            )
+        )
+
+        assert "TRAIN_ATTEMPT_ID=m-run-a2 MYSQL_HOST=127.0.0.1" in script
+        assert "| tee /logs/analyzer/trainer_m-run-a2.log; " in script
+
+
+class TestCompletionRecordFormat:
+    def test_record_path_is_named_after_the_attempt(self):
+        assert completion_record_path(Path("/done"), "run-1-a2") == Path("/done/run-1-a2.exit")
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [("0\n", 0), ("1", 1), ("  141 \n", 141), ("", None), ("abc\n", None), ("1\n2\n", None)],
+    )
+    def test_parses_only_a_single_integer(self, text: str, expected: int | None):
+        assert parse_completion_record(text) == expected
 
 
 class TestPromoteStagingToActive:

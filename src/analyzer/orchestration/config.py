@@ -152,6 +152,14 @@ class AutomationConfig:
     볼륨이 없는 배포에서도 기동은 깨지지 않고, `None`이면 실행 기록 저장소가
     모든 연산을 실패로 알려 REQ-ATR-003 경로(자동 조치 없음)로 동작한다."""
 
+    completion_record_dir: Path | None = None
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-004: 원격 학습·캠페인 시도가 끝날
+    때 원격 셸이 완료 기록(`<attempt_id>.exit`)을 쓰는 **맥북 쪽** 절대경로.
+    `trainer_log_base_dir`와 같은 계열(맥북 SMB 마운트 아래 리터럴 경로)이며
+    analyzer 컨테이너는 이 경로를 로컬로 읽지 않는다(SSH로 읽는다, OD-13).
+    승격 복사가 스테이징을 지우므로 `staging_models_root` 밖이어야 한다(research
+    R-3). 선택 항목이다 — `None`이면 원격 명령이 완료 기록을 쓰지 않는다."""
+
 
 def _optional_path(name: str) -> Path | None:
     """설정되지 않았거나 빈 문자열이면 `None` — 빈 값은 미설정으로 본다."""
@@ -225,4 +233,5 @@ def get_automation_config() -> AutomationConfig:
             os.environ["TRAIN_AUTOMATION_MONTHLY_SUMMARY_REPORT_PATH"]
         ),
         run_record_dir=_optional_path("TRAIN_AUTOMATION_RUN_RECORD_DIR"),
+        completion_record_dir=_optional_path("TRAIN_AUTOMATION_COMPLETION_RECORD_DIR"),
     )
