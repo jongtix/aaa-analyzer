@@ -52,8 +52,12 @@ SUNDAY_FIRE = datetime(2026, 11, 29, 1, 0, tzinfo=KST)
 GATE_TIMEOUT = 2 * 60 * 60.0
 _ATTEMPT_PATTERN = re.compile(r"TRAIN_ATTEMPT_ID=([A-Za-z0-9_-]+)")
 _MERGED_PATTERN = re.compile(r"--(no-)?merged-to-active")
-_MOUNT_GUARD_PATTERN = re.compile(r"^/mac/mount\.sh \|\| exit (\d+); ")
-_COMPLETION_READ_PATTERN = re.compile(r"^(?:/mac/mount\.sh \|\| exit (\d+); )?cat (\S+)$")
+_MOUNT_GUARD = r"/mac/mount\.sh(?P<quiet> >/dev/null 2>&1)? \|\| exit (?P<code>\d+); "
+_MOUNT_GUARD_PATTERN = re.compile(f"^{_MOUNT_GUARD}")
+_COMPLETION_READ_PATTERN = re.compile(f"^(?:{_MOUNT_GUARD})?cat (?P<path>\\S+)$")
+_MOUNT_SCRIPT_LINE = "already mounted: /mac/mnt"
+"""운영 마운트 스크립트가 성공할 때 출력에 쓰는 줄의 형태. 버리지 않으면 같은 세션의
+다른 출력과 섞인다."""
 
 
 def _config(tmp_path: Path) -> AutomationConfig:
@@ -215,11 +219,14 @@ class _FakeConnection:
             return CommandResult(exit_code=0 if target in mac.alive_attempts else 1)
         read = _COMPLETION_READ_PATTERN.match(command)
         if read is not None:
-            name = Path(read.group(2).strip("'")).stem
+            name = Path(read.group("path").strip("'")).stem
             mac.events.append(("read_completion", name, stamp))
+            code = read.group("code")
             if mac.mount_lost:
                 # 공유 아래의 기록은 보이지 않는다. 마운트 확인을 앞에 두면 그 실패 코드로 끝난다.
-                return CommandResult(exit_code=int(read.group(1)) if read.group(1) else 1)
+                return CommandResult(exit_code=int(code) if code else 1)
+            if code and not read.group("quiet") and on_output_line is not None:
+                on_output_line(_MOUNT_SCRIPT_LINE)
             if name not in mac.completion:
                 return CommandResult(exit_code=1)
             if on_output_line is not None:
@@ -233,7 +240,7 @@ class _FakeConnection:
             mount_guard = _MOUNT_GUARD_PATTERN.match(command)
             if mac.mount_lost:
                 # 마운트 스크립트를 앞에 두면 그 실패가 지정한 종료코드로 끝난다.
-                return CommandResult(exit_code=int(mount_guard.group(1)) if mount_guard else 1)
+                return CommandResult(exit_code=int(mount_guard.group("code")) if mount_guard else 1)
             return CommandResult(exit_code=0 if mac.staging_present else 1)
         if "cp -a" in command:
             mac.events.append(("promote", stamp))

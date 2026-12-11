@@ -472,3 +472,28 @@ def test_completion_read_separates_unmounted_share_from_absent_record(
     assert result.returncode == expected
     if expected == 0:
         assert parse_completion_record(result.stdout) == 0
+
+
+@pytest.mark.parametrize(
+    "line", ["already mounted: /Users/x/mnt/HDD_1", "mounted: /Users/x/mnt/HDD_1"]
+)
+def test_mount_script_output_does_not_mix_into_completion_record(tmp_path: Path, line: str):
+    """REQ-ATR-004: 운영 마운트 스크립트는 성공하면서 표준 출력에 한 줄을 쓴다. SSH
+    세션은 표준 출력과 표준 오류를 한 콜백으로 넘기므로(`exec_command`), 두 출력을
+    합쳐 읽어도 완료 기록만 남아야 한다."""
+    mount_path = tmp_path / "chatty-mount.sh"
+    mount_path.write_text(
+        f"#!/bin/bash\necho {shlex.quote(line)}\necho 'mount warning' >&2\nexit 0\n",
+        encoding="utf-8",
+    )
+    mount_path.chmod(0o755)
+    path = completion_record_path(tmp_path, "run-x-a1")
+    path.write_text("0\n", encoding="utf-8")
+    command = build_completion_record_read_command(mount_script_path=mount_path, record_path=path)
+
+    result = subprocess.run(
+        ["/bin/zsh", "-c", command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+
+    assert result.returncode == 0
+    assert parse_completion_record(result.stdout) == 0
