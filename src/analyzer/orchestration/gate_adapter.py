@@ -27,6 +27,7 @@ from analyzer.common.logging import get_logger
 from analyzer.orchestration.config import AutomationConfig
 from analyzer.orchestration.metrics import TrainingMetrics
 from analyzer.orchestration.promotion_gate import PromotionVerdict
+from analyzer.orchestration.run_record import validate_identifier
 from analyzer.orchestration.ssh_dispatch import SshConnection, connect_with_retry
 from analyzer.training.gate import deserialize_verdicts
 
@@ -68,6 +69,7 @@ def build_gate_remote_command(
     active_models_root: Path,
     cache_dir: Path,
     data_as_of: date,
+    attempt_id: str,
     feature_code_version: str,
     calendar_code: str,
     merged_to_active: bool,
@@ -85,7 +87,14 @@ def build_gate_remote_command(
     """REQ-ATG-008: 게이트 CLI(`python -m analyzer.training.gate`) 원격 호출
     명령을 조립한다 — `ssh_dispatch.build_remote_dispatch_command()`와 동일한
     DB 터널 수립 + 멱등 SMB 마운트 확인 + 터널 해제(trap) 패턴을 게이트
-    CLI 인자에 맞춰 재구성한다(신규 파일이므로 ssh_dispatch.py 무수정 유지)."""
+    CLI 인자에 맞춰 재구성한다(신규 파일이므로 ssh_dispatch.py 무수정 유지).
+
+    SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-005(design.md §5): 게이트 CLI 호출
+    앞에 시도 표식(`TRAIN_ATTEMPT_ID=<attempt_id>`)을 둔다. 게이트는 완료 기록을
+    쓰지 않으므로(design.md §1.1 — 결과는 매니페스트에 남고, 받지 못하면 멱등
+    재실행) 로그인 셸이 해석하는 기존 골격과 종료코드 판정은 그대로다. 로그인
+    셸은 복합 명령을 해석하는 동안 살아 있으므로 표식이 그 인자에 남는다."""
+    validate_identifier(attempt_id, what="attempt_id")
     quoted_db_tunnel_key_path = shlex.quote(str(db_tunnel_key_path))
     quoted_db_tunnel_username = shlex.quote(db_tunnel_username)
     quoted_db_tunnel_host = shlex.quote(db_tunnel_host)
@@ -109,6 +118,7 @@ def build_gate_remote_command(
     )
     mount_command = quoted_mount_script_path
     gate_command = (
+        f"TRAIN_ATTEMPT_ID={attempt_id} "
         f"MYSQL_HOST=127.0.0.1 MYSQL_PORT={db_tunnel_local_port} "
         f"MYSQL_DATABASE={quoted_mysql_database} "
         f"MYSQL_TRAINER_PASSWORD={quoted_mysql_trainer_password} "
@@ -153,6 +163,7 @@ def build_gate_promotion_fn(
     config: AutomationConfig,
     metrics: TrainingMetrics,
     data_as_of: date,
+    attempt_id: str,
     connection_factory: Callable[[], SshConnection],
     timeout_seconds: float | None = None,
     ssh_max_retries: int = 6,
@@ -166,6 +177,10 @@ def build_gate_promotion_fn(
     §B 리스크 4: `promotion_gate_fn(merged_to_active)` 시그니처에는 연결이
     없으므로, 어댑터는 `manual_run`과 동일한 `connection_factory` 클로저로
     **자체 SSH 연결**을 새로 연다(runner 보유 연결 재사용 불가).
+
+    `attempt_id`(SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5): 이 게이트가 속한
+    시도의 식별자. 학습 → 승격 → 게이트 사슬에서는 학습과 같은 시도 식별자이고,
+    게이트만 다시 실행하는 시도는 그 시도의 식별자를 받는다.
     """
     effective_timeout = (
         timeout_seconds if timeout_seconds is not None else resolve_gate_timeout_seconds()
@@ -196,6 +211,7 @@ def build_gate_promotion_fn(
                 active_models_root=config.active_models_root,
                 cache_dir=config.cache_dir,
                 data_as_of=data_as_of,
+                attempt_id=attempt_id,
                 feature_code_version=config.feature_code_version,
                 calendar_code=config.calendar_code,
                 merged_to_active=merged_to_active,

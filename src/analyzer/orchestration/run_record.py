@@ -73,6 +73,10 @@ class RunRecordStoreError(RuntimeError):
     """REQ-ATR-003: 실행 기록을 읽거나 쓸 수 없다."""
 
 
+# @MX:ANCHOR: [AUTO] 식별자 문자 검사 — 실행 기록 파일 이름, 원격 완료 기록·trainer
+# 로그 이름, 원격 `pgrep -f` 시도 표식 패턴이 모두 이 검사에 기대어 따로 이스케이프하지 않는다.
+# @MX:REASON: fan_in >= 3(run_record, ssh_dispatch, gate_adapter). 허용 문자를 넓히면 세 곳의
+# 셸·정규식 안전성이 함께 깨진다.
 def validate_identifier(value: str, *, what: str) -> str:
     """식별자가 파일 이름·원격 셸·`pgrep` 패턴에 그대로 넣어도 안전한지 검사한다."""
     if _IDENTIFIER_PATTERN.fullmatch(value) is None:
@@ -80,6 +84,10 @@ def validate_identifier(value: str, *, what: str) -> str:
     return value
 
 
+# @MX:ANCHOR: [AUTO] 시도 식별자 `<run_id>-a<n>` 생성 — 학습·캠페인·게이트 표식과 trainer
+# 로그·완료 기록 이름이 같은 값을 써야 회수 경로가 시도를 찾는다.
+# @MX:REASON: fan_in >= 3(runner, monthly_dispatch, api.main). 형식을 바꾸면 이미 떠 있는
+# 원격 프로세스의 표식·완료 기록과 어긋난다.
 def make_attempt_id(run_id: str, attempt_number: int) -> str:
     """design.md §5: 시도 식별자 `<run_id>-a<n>`. 원래 시도가 1번이다."""
     validate_identifier(run_id, what="run_id")

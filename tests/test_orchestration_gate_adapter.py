@@ -139,6 +139,7 @@ class TestBuildGateRemoteCommand:
             active_models_root=tmp_path / "models",
             cache_dir=tmp_path / "cache",
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             feature_code_version="v1",
             calendar_code="KRX",
             merged_to_active=True,
@@ -161,6 +162,7 @@ class TestBuildGateRemoteCommand:
             active_models_root=tmp_path / "models",
             cache_dir=tmp_path / "cache",
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             feature_code_version="v1",
             calendar_code="KRX",
             merged_to_active=False,
@@ -173,6 +175,64 @@ class TestBuildGateRemoteCommand:
         )
 
         assert "--no-merged-to-active" in command
+
+
+class TestGateAttemptMarker:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-005(design.md §5): 게이트 명령에도
+    시도 표식을 넣는다. 게이트는 완료 기록을 쓰지 않으므로(design.md §1.1) 로그인
+    셸이 해석하는 기존 골격을 그대로 두고 표식만 더한다."""
+
+    def _command(self, tmp_path: Path, attempt_id: str) -> str:
+        return build_gate_remote_command(
+            active_models_root=tmp_path / "models",
+            cache_dir=tmp_path / "cache",
+            data_as_of=date(2026, 8, 22),
+            attempt_id=attempt_id,
+            feature_code_version="v1",
+            calendar_code="KRX",
+            merged_to_active=True,
+            mount_script_path=tmp_path / "mount.sh",
+            db_tunnel_host="nas-host",
+            db_tunnel_key_path=tmp_path / "db_tunnel_key",
+            python_executable_path=tmp_path / "python",
+            mysql_database="aaa",
+            mysql_trainer_password="trainer-secret",
+        )
+
+    def test_marks_attempt_before_the_gate_cli_environment(self, tmp_path: Path):
+        command = self._command(tmp_path, "run-9-a3")
+
+        assert " && TRAIN_ATTEMPT_ID=run-9-a3 MYSQL_HOST=127.0.0.1 " in command
+        assert command.index("TRAIN_ATTEMPT_ID=") < command.index("-m analyzer.training.gate")
+
+    def test_keeps_login_shell_skeleton_and_exit_status(self, tmp_path: Path):
+        """게이트 종료코드 판정 경로(REQ-ATG-012)는 바뀌지 않는다."""
+        command = self._command(tmp_path, "run-9-a3")
+
+        assert command.startswith("set -o pipefail; ")
+        assert command.endswith("; exit $?")
+        assert "/bin/bash -c" not in command
+
+    def test_rejects_attempt_id_unsafe_for_the_pgrep_marker(self, tmp_path: Path):
+        with pytest.raises(ValueError):
+            self._command(tmp_path, "run 9")
+
+    def test_promotion_fn_dispatches_the_marked_gate_command(self, tmp_path: Path):
+        config = _make_config(tmp_path)
+        connection = _FakeConnection(output_lines=[serialize_verdicts({})])
+
+        promotion_gate_fn = build_gate_promotion_fn(
+            config=config,
+            metrics=MagicMock(),
+            data_as_of=date(2026, 8, 22),
+            attempt_id="run-9-a2",
+            connection_factory=lambda: connection,
+            sleep_fn=lambda _seconds: None,
+        )
+        promotion_gate_fn(True)
+
+        assert len(connection.executed_commands) == 1
+        assert "TRAIN_ATTEMPT_ID=run-9-a2 " in connection.executed_commands[0]
 
 
 class TestBuildGatePromotionFnSuccess:
@@ -195,6 +255,7 @@ class TestBuildGatePromotionFnSuccess:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             sleep_fn=lambda _seconds: None,
         )
@@ -223,6 +284,7 @@ class TestBuildGatePromotionFnSuccess:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             sleep_fn=lambda _seconds: None,
         )
@@ -246,6 +308,7 @@ class TestBuildGatePromotionFnFailures:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             ssh_max_retries=1,
             ssh_retry_interval_seconds=0.0,
@@ -267,6 +330,7 @@ class TestBuildGatePromotionFnFailures:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             sleep_fn=lambda _seconds: None,
         )
@@ -287,6 +351,7 @@ class TestBuildGatePromotionFnFailures:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             sleep_fn=lambda _seconds: None,
         )
@@ -306,6 +371,7 @@ class TestBuildGatePromotionFnFailures:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             sleep_fn=lambda _seconds: None,
         )
@@ -326,6 +392,7 @@ class TestBuildGatePromotionFnFailures:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             sleep_fn=lambda _seconds: None,
         )
@@ -349,6 +416,7 @@ class TestBuildGatePromotionFnFailures:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             ssh_max_retries=1,
             ssh_retry_interval_seconds=0.0,
@@ -376,6 +444,7 @@ class TestBuildGatePromotionFnFailureLogging:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             ssh_max_retries=1,
             ssh_retry_interval_seconds=0.0,
@@ -403,6 +472,7 @@ class TestBuildGatePromotionFnFailureLogging:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             sleep_fn=lambda _seconds: None,
         )
@@ -428,6 +498,7 @@ class TestBuildGatePromotionFnFailureLogging:
             config=config,
             metrics=metrics,
             data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
             connection_factory=lambda: connection,
             sleep_fn=lambda _seconds: None,
         )

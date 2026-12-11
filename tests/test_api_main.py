@@ -236,6 +236,9 @@ class TestWeeklyJobCallback:
         assert captured_run_training["data_as_of"] == date(2026, 8, 22)
         assert captured_gate_fn_kwargs["data_as_of"] == date(2026, 8, 22)
         assert captured_run_training["promotion_gate_fn"] is not None
+        # SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5: 원래 시도의 게이트는
+        # 학습과 같은 시도 식별자(<run_id>-a1)로 표식한다.
+        assert captured_gate_fn_kwargs["attempt_id"] == f"{captured_run_training['run_id']}-a1"
 
     def test_callback_raises_on_run_training_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

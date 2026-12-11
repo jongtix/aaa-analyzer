@@ -1,4 +1,4 @@
-"""원격 셸 명령 실제 실행 검증 (SPEC-ANALYZER-TRAIN-RECOVERY-001 AC-ATR-004).
+"""원격 셸 명령 실제 실행 검증 (SPEC-ANALYZER-TRAIN-RECOVERY-001 AC-ATR-004/005).
 
 NAS가 조립한 원격 명령 문자열을 로컬 `/bin/zsh -c`(맥북 로그인 셸과 같은 바깥
 셸)로 실제 실행한다. 학습 CLI는 `logging`으로 줄을 쓰고 지정한 코드로 끝나는
@@ -17,14 +17,19 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
 import pytest
 
+from analyzer.orchestration.gate_adapter import build_gate_remote_command
 from analyzer.orchestration.ssh_dispatch import (
+    build_any_remote_job_alive_command,
+    build_attempt_alive_command,
     build_remote_campaign_dispatch_command,
     build_remote_dispatch_command,
     completion_record_path,
@@ -164,6 +169,20 @@ def _attempt_command(rig: _Rig, kind: str, run_id: str, attempt_id: str) -> str:
     return _neutralize_tunnel(command)
 
 
+def _gate_command(rig: _Rig, attempt_id: str) -> str:
+    return _neutralize_tunnel(
+        build_gate_remote_command(
+            active_models_root=Path("/nonexistent/active"),
+            data_as_of=date(2026, 12, 5),
+            attempt_id=attempt_id,
+            merged_to_active=True,
+            mount_script_path=rig.mount_path,
+            python_executable_path=rig.python_path,
+            **_COMMON,  # pyright: ignore[reportArgumentType]
+        )
+    )
+
+
 def _legacy_command(rig: _Rig, kind: str, run_id: str) -> str:
     """구현 전(`origin/main` `6df06c9`) `_wrap_with_tunnel_mount_trap()` 골격과 같은
     형태의 명령. 터널만 `true`이고, CLI 인자는 대역이 읽지 않으므로 뺐다."""
@@ -292,3 +311,95 @@ def test_weekly_attempt_empties_previous_attempt_staging(rig: _Rig):
 
     assert not leftover.exists()
     assert sibling.read_text(encoding="utf-8") == "keep"
+
+
+class _Running:
+    """대상 프로세스 묶음을 띄우고, 끝나면 프로세스 그룹 단위로 정리한다."""
+
+    def __init__(self) -> None:
+        self._processes: list[subprocess.Popen[bytes]] = []
+
+    def start(self, shell: str, command: str) -> None:
+        process = subprocess.Popen(
+            [shell, "-c", command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_env(exit_code=0, delay=0.05, lines=2000),
+            start_new_session=True,
+        )
+        self._processes.append(process)
+        assert process.stdout is not None
+        assert process.stdout.readline().startswith(b"standin line")
+
+    def stop(self) -> None:
+        for process in self._processes:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 10
+        for process in self._processes:
+            try:
+                process.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _kill_group(process)
+            if process.stdout is not None:
+                process.stdout.close()
+
+
+@pytest.fixture
+def running() -> Iterator[_Running]:
+    group = _Running()
+    try:
+        yield group
+    finally:
+        group.stop()
+
+
+def _check(shell: str, command: str) -> list[int]:
+    """판별 명령을 단순 명령과 복합 명령(판별 셸이 살아 남는 꼴) 두 형태로 실행한다."""
+    return [
+        subprocess.run([shell, "-c", form], capture_output=True).returncode
+        for form in (command, f"{command}; exit $?")
+    ]
+
+
+@pytest.mark.parametrize("check_shell", ["/bin/bash", "/bin/zsh"])
+def test_two_layer_liveness_checks_under_real_shells(
+    rig: _Rig, running: _Running, check_shell: str
+):
+    """AC-ATR-005 (a)~(d): 종료코드 0 = 실행 중, 1 = 없음. 판별 셸 자신은 대상이
+    아니다 — 대상이 없을 때 두 형태 모두 1이 나오는 것으로 확인한다."""
+    if _pgrep("analyzer[.]training[.]") != 1:
+        pytest.skip("이 기계에서 실제 analyzer.training 프로세스가 돌고 있다")
+    run_a = f"a{uuid.uuid4().hex[:12]}"
+    run_b = f"b{uuid.uuid4().hex[:12]}"
+    attempt_a = f"{run_a}-a1"
+    attempt_b = f"{run_b}-a1"
+    any_job = build_any_remote_job_alive_command()
+    mine = build_attempt_alive_command(attempt_a)
+
+    # (a) 대상 없음
+    assert _check(check_shell, any_job) == [1, 1]
+    assert _check(check_shell, mine) == [1, 1]
+
+    # (d) 다른 시도 B의 학습형 명령만 실행 중
+    running.start("/bin/zsh", _attempt_command(rig, "train", run_b, attempt_b))
+    assert _check(check_shell, any_job) == [0, 0]
+    assert _check(check_shell, mine) == [1, 1]
+    running.stop()
+
+    # (b) 시도 A의 학습형 명령(/bin/bash -c로 감싼 복합 명령) 실행 중
+    running.start("/bin/zsh", _attempt_command(rig, "train", run_a, attempt_a))
+    assert _check(check_shell, any_job) == [0, 0]
+    assert _check(check_shell, mine) == [0, 0]
+    running.stop()
+
+    # (c) 시도 A의 게이트형 명령(zsh 복합 명령) 실행 중
+    running.start("/bin/zsh", _gate_command(rig, attempt_a))
+    assert _check(check_shell, any_job) == [0, 0]
+    assert _check(check_shell, mine) == [0, 0]
+    running.stop()
+
+    # 띄운 프로세스가 남지 않았다.
+    assert _pgrep(f"[{run_a[0]}]{run_a[1:]}") == 1
+    assert _pgrep(f"[{run_b[0]}]{run_b[1:]}") == 1
+    assert _check(check_shell, any_job) == [1, 1]
