@@ -124,6 +124,11 @@ class _ProbeFailed(Exception):
     신호가 아니므로 다음 재확인 때 다시 본다."""
 
 
+class _WolSendFailed(_ProbeFailed):
+    """WoL 매직패킷 송신이 재시도 끝에 실패했다(NAS 쪽 UDP 송신 오류). OD-11에 따라
+    디스패치 전 확인에서 나도 시도 1회로 센다."""
+
+
 class _RemoteSession:
     """한 SSH 세션 안에서 수행하는 원격 확인(design.md §3·§5)."""
 
@@ -371,6 +376,17 @@ class RecoveryCoordinator:
                 busy = self._probe(lambda session: session.any_job_alive())
             except _SshUnavailable:
                 return self._finish(run, FinalResult.GAVE_UP_SSH, failure_stage="ssh")
+            except _WolSendFailed as exc:
+                # OD-11: 디스패치 전 WoL 송신 실패도 시도 1회다. 횟수와 재시도 예약을 한
+                # 번에 저장하고, 게이트만 재실행할 차례였다면 그 종류를 유지한다.
+                self._log(run, "training run occupancy check wol failed error=%s", exc)
+                run.record = replace(run.record, attempt_count=run.record.attempt_count + 1)
+                run.first_attempt_pending = False
+                return self._schedule_retry(
+                    run,
+                    gate_only=self._next_dispatch_is_gate_only(run.record),
+                    failed_stage="wol",
+                )
             except _ProbeFailed as exc:
                 self._log(run, "training run occupancy check failed error=%s", exc)
                 return self._recheck_blocked(run)
@@ -684,7 +700,7 @@ class RecoveryCoordinator:
             self._wol_sender, self._config.target_mac_address, max_retries=self._wol_max_retries
         )
         if not wol.success:
-            raise _ProbeFailed(wol.error or "WoL 매직패킷 송신 실패")
+            raise _WolSendFailed(wol.error or "WoL 매직패킷 송신 실패")
         self._sleep_fn(self._wol_wait_seconds)
         try:
             connection = self._connection_factory()
