@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from analyzer.orchestration import activation as activation_module
+from analyzer.orchestration import promotion_gate as promotion_gate_module
 from analyzer.orchestration.promotion_gate import PromotionVerdict
 from analyzer.training import campaign_metrics as campaign_metrics_module
 from analyzer.training import gate as gate_module
@@ -493,3 +494,121 @@ class TestGateCliSubprocessInvocation:
         )
 
         assert result.returncode != 0
+
+
+_RERUN_DATA_AS_OF = date(2026, 11, 28)
+_RERUN_PREVIOUS = date(2026, 11, 21)
+_X = ("domestic", 20, "xgboost")
+_Y = ("overseas", 20, "xgboost")
+
+
+def _write_artifact_with_sha(models_root: Path, combo: tuple[str, int, str], day: date) -> Path:
+    model_path = _write_champion_artifact(models_root, *combo, day)
+    model_path.with_suffix(model_path.suffix + ".sha256").write_text("sha-" + day.isoformat())
+    return model_path
+
+
+def _seed_rerun_models(models_root: Path) -> None:
+    """X는 상시 게이트가 이미 `data_as_of` 모델로 승격했고, Y는 이전 날짜를 가리킨다."""
+    for combo in (_X, _Y):
+        _write_artifact_with_sha(models_root, combo, _RERUN_PREVIOUS)
+        _write_artifact_with_sha(models_root, combo, _RERUN_DATA_AS_OF)
+    activation_module.write_activation_manifest(
+        models_root,
+        activation_module.ActivationManifest(
+            market=_X[0],
+            horizon=_X[1],
+            algorithm=_X[2],
+            trained_date=_RERUN_DATA_AS_OF,
+            sidecar_sha256="sha-" + _RERUN_DATA_AS_OF.isoformat(),
+            promoted_at="2026-11-29T03:00:00+00:00",
+            promotion_basis={
+                "challenger_rank_ic": 0.031,
+                "champion_rank_ic": 0.012,
+                "path": "standing_gate",
+            },
+        ),
+    )
+    _write_champion_manifest(models_root, *_Y, _RERUN_PREVIOUS)
+
+
+class _JudgeSpy:
+    """`evaluate_promotion_gate()` 대역 — 받은 챔피언 경로를 기록하고 정해진 판정을 낸다.
+    매니페스트 갱신은 실제 `evaluate_and_promote()`가 한다."""
+
+    def __init__(self, promoted: dict[tuple[str, int, str], bool]) -> None:
+        self.promoted = promoted
+        self.judged: list[tuple[tuple[str, int, str], Path]] = []
+
+    def __call__(self, **kwargs: object) -> dict[tuple[str, int, str], PromotionVerdict]:
+        champion_paths = kwargs["champion_model_paths"]
+        assert isinstance(champion_paths, dict)
+        verdicts: dict[tuple[str, int, str], PromotionVerdict] = {}
+        for combo, path in champion_paths.items():
+            self.judged.append((combo, path))
+            verdicts[combo] = PromotionVerdict(
+                market=combo[0],
+                horizon=combo[1],
+                algorithm=combo[2],
+                promoted=self.promoted[combo],
+                challenger_rank_ic=0.02,
+                champion_rank_ic=0.03,
+                challenger_trained_date=_RERUN_DATA_AS_OF,
+            )
+        return verdicts
+
+
+def _run_rerun_gate(
+    models_root: Path, tmp_path: Path
+) -> dict[tuple[str, int, str], PromotionVerdict]:
+    return run_gate(
+        trainer_engine=MagicMock(),
+        models_root=models_root,
+        cache_dir=tmp_path / "cache",
+        data_as_of=_RERUN_DATA_AS_OF,
+        feature_code_version="v1",
+        calendar_code="KRX",
+        merged_to_active=True,
+    )
+
+
+@pytest.fixture
+def _rerun_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    models_root = tmp_path / "models"
+    _seed_rerun_models(models_root)
+    fake_panel = pd.DataFrame({"stock_code": ["S0"], "trade_date": [pd.Timestamp("2026-01-01")]})
+    monkeypatch.setattr(
+        gate_module.campaign_module, "_assemble_campaign_dataset", lambda *a, **k: fake_panel
+    )
+    return models_root
+
+
+class TestSameDataAsOfGateRerunCharacterization:
+    """plan.md §C-1 특성 테스트: 같은 `data_as_of`로 게이트를 다시 실행하면 지금은
+    이미 승격된 조합 X도 다시 판정한다(research R-7). REQ-ATR-021 구현 전 동작을 고정한다."""
+
+    def test_already_promoted_combo_is_judged_again_and_can_be_held_back(
+        self, _rerun_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        judge = _JudgeSpy({_X: False, _Y: True})
+        monkeypatch.setattr(promotion_gate_module, "evaluate_promotion_gate", judge)
+
+        verdicts = _run_rerun_gate(_rerun_env, tmp_path)
+
+        judged = dict(judge.judged)
+        assert set(judged) == {_X, _Y}
+        assert judged[_X].name.endswith(f"{_RERUN_DATA_AS_OF.isoformat()}.json")
+        assert verdicts[_X].promoted is False  # NAS는 X를 held-back으로 기록한다
+
+    def test_rerun_rewrites_the_manifest_of_a_repromoted_combo(
+        self, _rerun_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            promotion_gate_module, "evaluate_promotion_gate", _JudgeSpy({_X: True, _Y: True})
+        )
+        manifest_x = activation_module.activation_manifest_path(_rerun_env, *_X)
+        before = manifest_x.read_bytes()
+
+        _run_rerun_gate(_rerun_env, tmp_path)
+
+        assert manifest_x.read_bytes() != before  # promoted_at·promotion_basis가 다시 쓰인다
