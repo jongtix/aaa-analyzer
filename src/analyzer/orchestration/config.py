@@ -146,6 +146,18 @@ class AutomationConfig:
     """SPEC-ANALYZER-TRAIN-TUNING-001 REQ-ATT-011: 월간 캠페인 요약 리포트
     출력 경로."""
 
+    run_record_dir: Path | None = None
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-001: 실행 기록을 두는 컨테이너
+    안 디렉터리(NAS analyzer 전용 쓰기 볼륨, design.md §9). 선택 항목이다 —
+    볼륨이 없는 배포에서도 기동은 깨지지 않고, `None`이면 실행 기록 저장소가
+    모든 연산을 실패로 알려 REQ-ATR-003 경로(자동 조치 없음)로 동작한다."""
+
+
+def _optional_path(name: str) -> Path | None:
+    """설정되지 않았거나 빈 문자열이면 `None` — 빈 값은 미설정으로 본다."""
+    raw = os.environ.get(name, "")
+    return Path(raw) if raw else None
+
 
 def get_automation_config() -> AutomationConfig:
     """`TRAIN_AUTOMATION_*` 환경변수를 읽어 `AutomationConfig`를 구성한다.
@@ -212,4 +224,5 @@ def get_automation_config() -> AutomationConfig:
         monthly_summary_report_path=Path(
             os.environ["TRAIN_AUTOMATION_MONTHLY_SUMMARY_REPORT_PATH"]
         ),
+        run_record_dir=_optional_path("TRAIN_AUTOMATION_RUN_RECORD_DIR"),
     )

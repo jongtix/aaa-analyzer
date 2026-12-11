@@ -287,3 +287,27 @@ class TestGetAutomationConfig:
         config = get_automation_config()
 
         assert config.monthly_summary_report_path == Path("/other/reports/monthly-summary.json")
+
+
+class TestRunRecordDirConfig:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-001/003: 실행 기록 디렉터리는
+    설정에서 온다. 볼륨이 아직 없는 배포(aaa-infra PR 2 이전)에서도 기동이
+    깨지지 않도록 선택 항목이며, 없으면 `None`이다(REQ-ATR-003 경로)."""
+
+    def test_run_record_dir_defaults_to_none(self, monkeypatch: pytest.MonkeyPatch):
+        _set_required_env(monkeypatch)
+        monkeypatch.delenv("TRAIN_AUTOMATION_RUN_RECORD_DIR", raising=False)
+
+        assert get_automation_config().run_record_dir is None
+
+    def test_run_record_dir_reads_configured_value(self, monkeypatch: pytest.MonkeyPatch):
+        _set_required_env(monkeypatch)
+        monkeypatch.setenv("TRAIN_AUTOMATION_RUN_RECORD_DIR", "/var/lib/aaa-analyzer/runs")
+
+        assert get_automation_config().run_record_dir == Path("/var/lib/aaa-analyzer/runs")
+
+    def test_empty_run_record_dir_is_treated_as_unset(self, monkeypatch: pytest.MonkeyPatch):
+        _set_required_env(monkeypatch)
+        monkeypatch.setenv("TRAIN_AUTOMATION_RUN_RECORD_DIR", "")
+
+        assert get_automation_config().run_record_dir is None
