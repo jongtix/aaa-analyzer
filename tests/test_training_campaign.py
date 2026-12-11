@@ -16,7 +16,9 @@ from typing import cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import optuna
 import pandas as pd
+import pytest
 from _pandas_helpers import col
 
 from analyzer.training import campaign as campaign_module
@@ -591,6 +593,124 @@ class TestMainCli:
         assert exit_code == 0
         _, call_kwargs = mock_activate.call_args
         assert call_kwargs["optuna_trials"] == 100
+
+
+class TestTrainRunIdReachesOptunaTuning:
+    """REQ-ATR-022: NAS가 원격 명령에 넣는 `TRAIN_RUN_ID`가 CLI → 진입점 → 튜닝까지
+    전달되어, 재시도 시 같은 논리 실행이 끝낸 trial만큼 덜 실행한다(새 CLI 인자 없음,
+    REQ-ATR-017)."""
+
+    _CLI_ARGS_SUFFIX = ("--data-as-of", "2026-12-01", "--feature-code-version", "v1")
+
+    def _run_main(self, tmp_path: Path) -> MagicMock:
+        with (
+            patch.object(campaign_module, "build_trainer_engine", return_value=MagicMock()),
+            patch.object(
+                campaign_module,
+                "run_walk_forward_campaign_and_activate",
+                return_value=campaign_module.CampaignActivationResult(
+                    campaign_result=campaign_module.CampaignResult(success=True)
+                ),
+            ) as mock_activate,
+        ):
+            exit_code = main(
+                [
+                    "--cache-dir",
+                    str(tmp_path / "cache"),
+                    "--models-root",
+                    str(tmp_path / "models"),
+                    "--optuna-storage-dir",
+                    str(tmp_path / "optuna"),
+                    "--summary-report-path",
+                    str(tmp_path / "summary.md"),
+                    *self._CLI_ARGS_SUFFIX,
+                ]
+            )
+        assert exit_code == 0
+        return mock_activate
+
+    def test_main_forwards_train_run_id_env_as_run_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("TRAIN_RUN_ID", "monthly-2026-12-01")
+
+        mock_activate = self._run_main(tmp_path)
+
+        assert mock_activate.call_args.kwargs["run_id"] == "monthly-2026-12-01"
+
+    @pytest.mark.parametrize("env_value", [None, ""], ids=["unset", "empty"])
+    def test_main_passes_none_when_train_run_id_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_value: str | None
+    ):
+        if env_value is None:
+            monkeypatch.delenv("TRAIN_RUN_ID", raising=False)
+        else:
+            monkeypatch.setenv("TRAIN_RUN_ID", env_value)
+
+        mock_activate = self._run_main(tmp_path)
+
+        assert mock_activate.call_args.kwargs["run_id"] is None
+
+    def test_entrypoint_forwards_run_id_to_every_tuning_call(self, tmp_path: Path):
+        panel = _make_synthetic_panel(n_dates=900)
+        with (
+            patch.object(
+                campaign_module.train_module, "_assemble_market_dataset", return_value=panel
+            ),
+            patch.object(campaign_module, "fetch_market_calendar", return_value=MagicMock()),
+            patch.object(
+                campaign_module,
+                "tune_initial_history_hyperparameters",
+                return_value={"n_estimators": 5},
+            ) as tune_spy,
+            patch.object(
+                campaign_module,
+                "run_campaign_for_market_horizon",
+                side_effect=lambda *_a, **_kw: _crafted_fold_records(3),
+            ),
+        ):
+            run_walk_forward_campaign_and_activate(
+                trainer_engine=MagicMock(),
+                calendar_code="KRX",
+                cache_dir=tmp_path / "cache",
+                models_root=tmp_path / "models",
+                data_as_of=date(2026, 12, 1),
+                feature_code_version="v1",
+                optuna_storage_dir=tmp_path / "optuna",
+                summary_report_path=tmp_path / "summary.md",
+                oos_span_years=2,
+                run_id="monthly-2026-12-01",
+            )
+
+        assert tune_spy.call_count == len(POINT_COMBOS)
+        assert all(c.kwargs["run_id"] == "monthly-2026-12-01" for c in tune_spy.call_args_list)
+
+    def test_retry_with_same_run_id_runs_only_remaining_trials(self, tmp_path: Path):
+        # Arrange — 첫 시도가 목표 3개를 모두 끝낸 상태를 실제 튜닝으로 만든다.
+        panel = _make_synthetic_panel(n_dates=900)
+        tune_kwargs = {
+            "panel": panel,
+            "market": "domestic",
+            "horizon": 20,
+            "algorithm": "lightgbm",
+            "storage_dir": tmp_path,
+            "trial_count": 3,
+            "oos_span_years": 2,
+        }
+        campaign_module.tune_initial_history_hyperparameters(**tune_kwargs, run_id="run-a")
+
+        # Act — 같은 논리 실행의 재시도, 그리고 다음 달(다른 논리 실행).
+        campaign_module.tune_initial_history_hyperparameters(**tune_kwargs, run_id="run-a")
+        campaign_module.tune_initial_history_hyperparameters(**tune_kwargs, run_id="run-b")
+
+        # Assert
+        study = optuna.load_study(
+            study_name="campaign_domestic_20_lightgbm",
+            storage=f"sqlite:///{tmp_path / 'optuna_domestic_20.db'}",
+        )
+        run_ids = [t.user_attrs.get("train_run_id") for t in study.trials]
+        assert run_ids.count("run-a") == 3
+        assert run_ids.count("run-b") == 3
 
 
 class TestPart0IntegrationWiring:
