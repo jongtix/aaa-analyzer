@@ -601,6 +601,7 @@ class RecoveryCoordinator:
 
     def _monthly_post_processing(self, run: _Run) -> datetime:
         """REQ-ATR-006 월간: 성공 지표 → 보존 정책. 월간 마감은 적용하지 않는다(OD-23)."""
+        self._log(run, "training run recovery start kind=monthly")
         try:
             record_monthly_success(
                 metrics=self._metrics,

@@ -125,6 +125,27 @@ class TestJsonFormatter:
 
         assert "stage_marker" not in parsed
 
+    def test_format_includes_run_and_attempt_fields_when_extra_sets_them(self):
+        """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-023: 회수·대기·재시도·포기 로그는
+        논리 실행 식별자와 시도 번호를 메시지 문자열이 아닌 필드로 남긴다."""
+        formatter = JsonFormatter()
+        record = self._make_record()
+        record.run_id = "weeklyrun01"
+        record.attempt = 2
+
+        parsed = json.loads(formatter.format(record))
+
+        assert parsed["run_id"] == "weeklyrun01"
+        assert parsed["attempt"] == 2
+
+    def test_format_omits_run_and_attempt_fields_when_not_set(self):
+        formatter = JsonFormatter()
+
+        parsed = json.loads(formatter.format(self._make_record()))
+
+        assert "run_id" not in parsed
+        assert "attempt" not in parsed
+
 
 class TestGetLogger:
     def test_get_logger_returns_logger_with_json_formatter(self):

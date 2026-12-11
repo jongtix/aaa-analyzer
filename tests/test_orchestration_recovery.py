@@ -6,6 +6,8 @@
 순서가 운영 경로와 같다. 시계는 `_Clock`이 쥐고 긴 대기(`wait_fn`)만 시계를 움직인다.
 """
 
+import json
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -16,6 +18,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from prometheus_client import CollectorRegistry
 
+from analyzer.common.logging import JsonFormatter
 from analyzer.orchestration.config import AutomationConfig
 from analyzer.orchestration.gate_adapter import build_gate_promotion_fn
 from analyzer.orchestration.metrics import TRAINING_RUN_TOTAL_NAME, TrainingMetrics
@@ -1525,3 +1528,93 @@ class TestRecoveredSignal:
         h.run_spawned()
 
         assert self._recovered(h) == 0
+
+
+class TestStructuredLogs:
+    """AC-ATR-023 (analyzer 쪽): 회수·대기·게이트 재실행·재시도 시도·포기 로그마다 논리
+    실행 식별자와 시도 번호가 JSON 필드로 남는다."""
+
+    _EVENTS = {
+        "recovery": "training run recovery start",
+        "wait": "training run waiting for remote",
+        "blocked": "training run blocked",
+        "gate_rerun": "training run attempt dispatch kind=gate",
+        "retry_scheduled": "training run retry scheduled",
+        "retry_dispatch": "training run attempt dispatch kind=train",
+        "give_up": "training run finished result=gave_up",
+    }
+
+    def _payloads(self, caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
+        formatter = JsonFormatter()
+        return [
+            json.loads(formatter.format(record))
+            for record in caplog.records
+            if record.name == "analyzer.orchestration.recovery"
+        ]
+
+    def _assert_fields(self, payloads: list[dict[str, object]], event: str, run_id: str) -> None:
+        prefix = self._EVENTS[event]
+        matching = [p for p in payloads if str(p["message"]).startswith(prefix)]
+        assert matching, f"{event} 로그가 없습니다"
+        for payload in matching:
+            assert payload["run_id"] == run_id
+            assert isinstance(payload["attempt"], int)
+
+    def test_weekly_events_carry_run_and_attempt(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        caplog.set_level(logging.INFO, logger="analyzer.orchestration.recovery")
+        gate_started = SUNDAY_FIRE + timedelta(hours=3)
+        h = _harness(tmp_path, start=gate_started + timedelta(minutes=10))
+        _seed(
+            h,
+            phase=RunPhase.GATE_RUNNING,
+            remote_job=RemoteJob(kind="gate", attempt_number=1, dispatched_at=gate_started),
+        )
+        h.mac.alive_attempts.add(f"{RUN_ID}-a1")
+        h.clock.hooks.append(
+            (gate_started + timedelta(minutes=40), lambda: h.mac.alive_attempts.clear())
+        )
+        h.mac.gate_results = [CommandResult(exit_code=1)]
+        h.mac.train_exit_codes = [1]
+
+        _resume(h)
+
+        payloads = self._payloads(caplog)
+        for event in ("wait", "gate_rerun", "retry_scheduled"):
+            self._assert_fields(payloads, event, RUN_ID)
+
+    def test_restart_recovery_retry_and_give_up_carry_run_and_attempt(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        caplog.set_level(logging.INFO, logger="analyzer.orchestration.recovery")
+        h = _harness(tmp_path, start=SUNDAY_FIRE + timedelta(hours=1))
+        _seed(h)
+        h.mac.completion[f"{RUN_ID}-a1"] = "1"
+        h.mac.train_exit_codes = [1, 1, 1]
+
+        _resume(h)
+
+        payloads = self._payloads(caplog)
+        for event in ("retry_scheduled", "retry_dispatch", "give_up"):
+            self._assert_fields(payloads, event, RUN_ID)
+
+    def test_monthly_recovery_and_blocked_carry_run_and_attempt(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        caplog.set_level(logging.INFO, logger="analyzer.orchestration.recovery")
+        h = _harness(tmp_path, start=datetime(2027, 2, 1, 9, 0, tzinfo=KST))
+        _seed(
+            h,
+            run_id=MONTHLY_RUN_ID,
+            run_kind="monthly",
+            phase=RunPhase.POST_PROCESSING,
+            deadline=compute_deadline("monthly", date(2027, 2, 1)),
+        )
+        _resume(h)
+        h.mac.running_commands.append("python -m analyzer.training.train")
+        _fire_weekly(h, run_id="otherweekly")
+
+        payloads = self._payloads(caplog)
+        self._assert_fields(payloads, "recovery", MONTHLY_RUN_ID)
+        self._assert_fields(payloads, "blocked", "otherweekly")
