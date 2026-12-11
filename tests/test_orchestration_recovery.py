@@ -1442,3 +1442,86 @@ class TestFailureSignals:
         assert _remote_work(h) == ["train"]
         assert h.failures() == {"run_record": 1.0, "training": 1.0}
         assert h.outcomes("retry_scheduled") == {}
+
+
+class TestRecoveredSignal:
+    """M5 — design.md §12: 회수·재시도를 거친 최종 성공은 기존 성공 기록에 더해
+    `stage="recovery", outcome="recovered"`를 정확히 1회 남긴다. 첫 시도 성공은 그대로다
+    (AC-ATR-023/024)."""
+
+    def _recovered(self, h: _Harness) -> float:
+        return h.counter("recovery", "recovered")
+
+    def test_first_attempt_success_is_unchanged(self, tmp_path: Path):
+        h = _harness(tmp_path)
+
+        _fire_weekly(h)
+
+        assert self._recovered(h) == 0
+        assert h.counter("success", "success") == 1
+
+    def test_retry_success_is_recovered(self, tmp_path: Path):
+        h = _harness(tmp_path)
+        h.mac.train_exit_codes = [1, 0]
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert self._recovered(h) == 1
+        assert h.counter("success", "success") == 1
+
+    def test_gate_only_rerun_success_is_recovered(self, tmp_path: Path):
+        h = _harness(tmp_path)
+        h.mac.gate_results = [CommandResult(exit_code=1)]
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert self._recovered(h) == 1
+
+    def test_restart_recovery_is_recovered(self, tmp_path: Path):
+        h = _harness(tmp_path)
+        _seed(h)
+        h.mac.completion[f"{RUN_ID}-a1"] = "0"
+
+        _resume(h)
+
+        assert h.record().final_result is FinalResult.SUCCEEDED
+        assert self._recovered(h) == 1
+
+    def test_monthly_post_processing_recovery_is_recovered(self, tmp_path: Path):
+        h = _harness(tmp_path, start=datetime(2027, 2, 1, 9, 0, tzinfo=KST))
+        _seed(
+            h,
+            run_id=MONTHLY_RUN_ID,
+            run_kind="monthly",
+            phase=RunPhase.POST_PROCESSING,
+            deadline=compute_deadline("monthly", date(2027, 2, 1)),
+        )
+
+        _resume(h)
+
+        assert self._recovered(h) == 1
+
+    @pytest.mark.parametrize("exit_codes", [[0], [1, 0]], ids=["first", "retry"])
+    def test_monthly_success(self, tmp_path: Path, exit_codes: list[int]):
+        fire = datetime(2027, 2, 1, 6, 0, tzinfo=KST)
+        h = _harness(tmp_path, start=fire)
+        h.mac.campaign_exit_codes = list(exit_codes)
+
+        h.coordinator.fire(
+            run_kind="monthly", run_id=MONTHLY_RUN_ID, data_as_of=date(2027, 1, 31), fired_at=fire
+        )
+        h.run_spawned()
+
+        assert self._recovered(h) == (len(exit_codes) - 1)
+        assert h.counter("success", "success") == 1
+
+    def test_final_failure_is_not_recovered(self, tmp_path: Path):
+        h = _harness(tmp_path)
+        h.mac.train_exit_codes = [1, 1, 1, 1]
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert self._recovered(h) == 0

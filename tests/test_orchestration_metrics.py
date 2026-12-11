@@ -356,3 +356,16 @@ class TestTrainingMetricsRecoverySignals:
             )
             is None
         )
+
+    def test_recovered_is_a_single_recovery_stage_sample(self):
+        registry = CollectorRegistry()
+        metrics = TrainingMetrics(registry=registry)
+
+        metrics.record_recovered()
+
+        assert (
+            registry.get_sample_value(
+                TRAINING_RUN_TOTAL_NAME, {"stage": "recovery", "outcome": "recovered"}
+            )
+            == 1.0
+        )
