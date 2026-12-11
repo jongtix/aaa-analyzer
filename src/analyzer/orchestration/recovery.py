@@ -38,7 +38,11 @@ from analyzer.orchestration.gate_adapter import (
     GateTimeoutFailure,
 )
 from analyzer.orchestration.metrics import TrainingMetrics
-from analyzer.orchestration.monthly_dispatch import MonthlyCampaignRunError, record_monthly_success
+from analyzer.orchestration.monthly_dispatch import (
+    MONTHLY_SUCCESS_COMBO,
+    MonthlyCampaignRunError,
+    record_monthly_success,
+)
 from analyzer.orchestration.promotion_gate import PromotionVerdict
 from analyzer.orchestration.run_record import (
     FinalResult,
@@ -94,8 +98,9 @@ _OCCUPYING_PHASES = frozenset(
 보이지 않으므로 학습과 게이트 사이의 틈을 이 점유가 막는다."""
 
 PromotionGateFn = Callable[[bool], Mapping[tuple[str, int, str], PromotionVerdict]]
-WeeklyAttemptFn = Callable[[str, date, int, StageListener], RunOutcome]
-"""(run_id, data_as_of, 시도 번호, 단계 알림) → 주간 학습 → 승격 → 게이트 1회."""
+WeeklyAttemptFn = Callable[[str, date, int, StageListener, PromotionGateFn], RunOutcome]
+"""(run_id, data_as_of, 시도 번호, 단계 알림, 게이트 함수) → 주간 학습 → 승격 → 게이트 1회.
+게이트 함수는 코디네이터가 넘긴다 — 성공 기록을 실행 기록에 남기기 위해서다(REQ-ATR-021)."""
 MonthlyAttemptFn = Callable[[str, date, int, StageListener], None]
 """(run_id, data_as_of, 시도 번호, 단계 알림) → 월간 캠페인 1회. 실패는
 `MonthlyCampaignRunError`로 알린다."""
@@ -429,15 +434,26 @@ class RecoveryCoordinator:
                     attempt_number=run.record.attempt_count,
                     dispatched_at=self._now(),
                 )
-            self._update(run, phase=phase, remote_job=remote_job)
+            recorded = run.record.recorded_success_combos
+            if phase is RunPhase.POST_PROCESSING:
+                # monthly_dispatch는 이 알림 바로 다음에 성공 지표를 남긴다. 표식을 먼저
+                # 저장해 두면 보존 정책 도중 재시작해도 성공 지표를 다시 남기지 않는다.
+                recorded = recorded | {MONTHLY_SUCCESS_COMBO}
+            self._update(run, phase=phase, remote_job=remote_job, recorded_success_combos=recorded)
 
         return _on_stage
 
     def _weekly_attempt(self, run: _Run, attempt_number: int) -> datetime:
         record = run.record
+        gate_fn = self._tracked_gate_fn(
+            run,
+            self._gate_fn_factory(
+                record.data_as_of, make_attempt_id(record.run_id, attempt_number)
+            ),
+        )
         try:
             outcome = self._weekly_attempt_fn(
-                record.run_id, record.data_as_of, attempt_number, self._listener(run)
+                record.run_id, record.data_as_of, attempt_number, self._listener(run), gate_fn
             )
         except Exception as exc:
             return self._after_gate_exception(run, exc)
@@ -590,7 +606,7 @@ class RecoveryCoordinator:
                 kind="gate", attempt_number=record.attempt_count, dispatched_at=self._now()
             ),
         )
-        gate_fn = self._gate_fn_factory(record.data_as_of, attempt_id)
+        gate_fn = self._tracked_gate_fn(run, self._gate_fn_factory(record.data_as_of, attempt_id))
         try:
             verdicts = gate_fn(merged_to_active)
         except Exception as exc:
@@ -600,8 +616,15 @@ class RecoveryCoordinator:
         return self._finish(run, FinalResult.SUCCEEDED, recovered=True)
 
     def _monthly_post_processing(self, run: _Run) -> datetime:
-        """REQ-ATR-006 월간: 성공 지표 → 보존 정책. 월간 마감은 적용하지 않는다(OD-23)."""
+        """REQ-ATR-006 월간: 성공 지표 → 보존 정책. 월간 마감은 적용하지 않는다(OD-23).
+
+        이 논리 실행의 성공 지표를 이미 남겼으면(세션 안 후처리 도중 재시작) 보존 정책만
+        다시 한다. 아직이면 표식을 먼저 저장한 뒤 남긴다(REQ-ATR-021 "정확히 1회")."""
         self._log(run, "training run recovery start kind=monthly")
+        recorded = run.record.recorded_success_combos
+        already_recorded = MONTHLY_SUCCESS_COMBO in recorded
+        if not already_recorded:
+            self._update(run, recorded_success_combos=recorded | {MONTHLY_SUCCESS_COMBO})
         try:
             record_monthly_success(
                 metrics=self._metrics,
@@ -609,6 +632,7 @@ class RecoveryCoordinator:
                 combos=POINT_COMBOS,
                 run_id=run.record.run_id,
                 time_fn=self._time_fn,
+                record_success_metric=not already_recorded,
             )
         except Exception:
             _logger.error(
@@ -618,6 +642,29 @@ class RecoveryCoordinator:
                 extra={"run_id": run.record.run_id, "attempt": run.record.attempt_count},
             )
         return self._finish(run, FinalResult.SUCCEEDED, recovered=True)
+
+    def _tracked_gate_fn(self, run: _Run, gate_fn: PromotionGateFn) -> PromotionGateFn:
+        """REQ-ATR-021: 게이트 판정에서 이 논리 실행이 이미 성공을 기록한 "이미 승격됨"
+        조합을 빼고, 새로 성공으로 기록될 조합은 기록 전에 실행 기록에 남긴다.
+
+        반환된 판정은 받은 쪽(runner 또는 `_weekly_post_success()`)이 그대로 기록한다.
+        표식을 먼저 저장하므로, 기록과 최종 결과 저장 사이에 재시작해도 다시 실행된
+        게이트의 "이미 승격됨" 조합은 또 기록되지 않는다."""
+
+        def _tracked(merged_to_active: bool) -> Mapping[tuple[str, int, str], PromotionVerdict]:
+            verdicts = gate_fn(merged_to_active)
+            recorded = run.record.recorded_success_combos
+            kept = {
+                combo: verdict
+                for combo, verdict in verdicts.items()
+                if not (verdict.already_promoted and combo in recorded)
+            }
+            newly_succeeded = {combo for combo, verdict in kept.items() if verdict.promoted}
+            if not newly_succeeded <= recorded:
+                self._update(run, recorded_success_combos=recorded | newly_succeeded)
+            return kept
+
+        return _tracked
 
     # ------------------------------------------------------------------ 원격 확인
 

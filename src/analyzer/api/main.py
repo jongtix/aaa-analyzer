@@ -144,7 +144,11 @@ def build_recovery_coordinator(
         )
 
     def weekly_attempt(
-        run_id: str, data_as_of: date, attempt_number: int, listener: StageListener
+        run_id: str,
+        data_as_of: date,
+        attempt_number: int,
+        listener: StageListener,
+        promotion_gate_fn: PromotionGateFn,
     ) -> RunOutcome:
         return run_training(
             run_kind="weekly",
@@ -155,7 +159,7 @@ def build_recovery_coordinator(
             data_as_of=data_as_of,
             config=config,
             metrics=metrics,
-            promotion_gate_fn=gate_fn_factory(data_as_of, make_attempt_id(run_id, attempt_number)),
+            promotion_gate_fn=promotion_gate_fn,
             params_from_active_meta=config.active_models_root,
             attempt_number=attempt_number,
             stage_listener=listener,

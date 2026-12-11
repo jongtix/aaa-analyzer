@@ -21,12 +21,13 @@ from prometheus_client import CollectorRegistry
 from analyzer.common.logging import JsonFormatter
 from analyzer.orchestration.config import AutomationConfig
 from analyzer.orchestration.gate_adapter import build_gate_promotion_fn
-from analyzer.orchestration.metrics import TRAINING_RUN_TOTAL_NAME, TrainingMetrics
+from analyzer.orchestration.metrics import RANK_IC_NAME, TRAINING_RUN_TOTAL_NAME, TrainingMetrics
 from analyzer.orchestration.monthly_dispatch import execute_monthly_campaign_run
 from analyzer.orchestration.promotion_gate import PromotionVerdict
 from analyzer.orchestration.recovery import (
     MAX_ATTEMPTS,
     RETRY_INTERVAL,
+    PromotionGateFn,
     RecoveryCoordinator,
     compute_deadline,
 )
@@ -38,7 +39,6 @@ from analyzer.orchestration.run_record import (
     RunRecordStore,
     RunRecordStoreError,
     StageListener,
-    make_attempt_id,
 )
 from analyzer.orchestration.runner import RunOutcome, execute_scheduled_training_run
 from analyzer.orchestration.ssh_dispatch import CommandResult
@@ -376,7 +376,11 @@ def _harness(
         )
 
     def weekly_attempt(
-        run_id: str, data_as_of: date, attempt_number: int, listener: StageListener
+        run_id: str,
+        data_as_of: date,
+        attempt_number: int,
+        listener: StageListener,
+        promotion_gate_fn: PromotionGateFn,
     ) -> RunOutcome:
         return execute_scheduled_training_run(
             run_kind="weekly",
@@ -391,7 +395,7 @@ def _harness(
             metrics=metrics,
             sleep_fn=lambda _s: None,
             time_fn=clock.time,
-            promotion_gate_fn=gate_fn_factory(data_as_of, make_attempt_id(run_id, attempt_number)),
+            promotion_gate_fn=promotion_gate_fn,
             attempt_number=attempt_number,
             stage_listener=listener,
             emit_failure_signal=False,
@@ -1179,13 +1183,17 @@ class TestLessCommonPaths:
         raised = {"n": 0}
 
         def _flaky(
-            run_id: str, data_as_of: date, attempt_number: int, listener: StageListener
+            run_id: str,
+            data_as_of: date,
+            attempt_number: int,
+            listener: StageListener,
+            gate_fn: PromotionGateFn,
         ) -> RunOutcome:
             if raised["n"] == 0:
                 raised["n"] += 1
                 listener(RunPhase.REMOTE_RUNNING, "train")
                 raise OSError("channel closed (fake)")
-            return original(run_id, data_as_of, attempt_number, listener)
+            return original(run_id, data_as_of, attempt_number, listener, gate_fn)
 
         h.coordinator._weekly_attempt_fn = _flaky
 
@@ -1330,11 +1338,15 @@ class TestFailureSignals:
         original = h.coordinator._weekly_attempt_fn
 
         def _wol_fails_once(
-            run_id: str, data_as_of: date, attempt_number: int, listener: StageListener
+            run_id: str,
+            data_as_of: date,
+            attempt_number: int,
+            listener: StageListener,
+            gate_fn: PromotionGateFn,
         ) -> RunOutcome:
             attempts["n"] += 1
             h.wol.fails = attempts["n"] == 1
-            return original(run_id, data_as_of, attempt_number, listener)
+            return original(run_id, data_as_of, attempt_number, listener, gate_fn)
 
         h.coordinator._weekly_attempt_fn = _wol_fails_once
 
@@ -1618,3 +1630,144 @@ class TestStructuredLogs:
         payloads = self._payloads(caplog)
         self._assert_fields(payloads, "recovery", MONTHLY_RUN_ID)
         self._assert_fields(payloads, "blocked", "otherweekly")
+
+
+_X = ("domestic", 20, "xgboost")
+_Y = ("overseas", 20, "xgboost")
+_MONTHLY_SENTINEL = ("all", 0, "all")
+
+
+def _combo_verdict(
+    combo: tuple[str, int, str], *, promoted: bool = True, already_promoted: bool = False
+) -> PromotionVerdict:
+    return PromotionVerdict(
+        market=combo[0],
+        horizon=combo[1],
+        algorithm=combo[2],
+        promoted=promoted,
+        challenger_rank_ic=0.031 if already_promoted else 0.02,
+        champion_rank_ic=0.012,
+        challenger_trained_date=SATURDAY,
+        already_promoted=already_promoted,
+    )
+
+
+class TestSuccessRecordedOnce:
+    """M7 — REQ-ATR-021 / AC-ATR-021 (NAS 쪽): "이미 승격됨" 조합은 보류로 기록하지 않고,
+    이 논리 실행에서 아직 성공을 기록하지 않았을 때만 성공을 1회 기록한다. 기록한 조합은
+    실행 기록에 남아 재시작 뒤에도 다시 기록되지 않는다."""
+
+    def _seed_gate_running(self, h: _Harness, recorded: frozenset[tuple[str, int, str]]) -> None:
+        _seed(
+            h,
+            phase=RunPhase.GATE_RUNNING,
+            remote_job=RemoteJob(kind="gate", attempt_number=1, dispatched_at=SUNDAY_FIRE),
+            recorded_success_combos=recorded,
+        )
+
+    def _held_back(self, h: _Harness) -> float:
+        return h.counter("success", "held-back")
+
+    def _rank_ic(self, h: _Harness, combo: tuple[str, int, str]) -> float | None:
+        return h.registry.get_sample_value(
+            RANK_IC_NAME, {"market": combo[0], "horizon": str(combo[1]), "algorithm": combo[2]}
+        )
+
+    def test_already_promoted_combo_recorded_once_when_not_yet_recorded(self, tmp_path: Path):
+        h = _harness(tmp_path, start=SUNDAY_FIRE + timedelta(hours=1))
+        self._seed_gate_running(h, frozenset())
+        h.mac.gate_results = [[_combo_verdict(_X, already_promoted=True), _combo_verdict(_Y)]]
+
+        _resume(h)
+
+        assert _remote_work(h) == ["gate"]
+        assert h.counter("success", "success") == 2  # X(이미 승격됨) 1 + Y 1
+        assert self._held_back(h) == 0
+        assert self._rank_ic(h, _X) == 0.031  # promotion_basis 값
+        assert h.record().recorded_success_combos == frozenset({_X, _Y})
+
+    def test_already_recorded_combo_is_not_recorded_again(self, tmp_path: Path):
+        """게이트를 한 번 더 실행해도 X의 성공 기록은 늘지 않는다."""
+        h = _harness(tmp_path, start=SUNDAY_FIRE + timedelta(hours=1))
+        self._seed_gate_running(h, frozenset({_X}))
+        h.mac.gate_results = [[_combo_verdict(_X, already_promoted=True), _combo_verdict(_Y)]]
+
+        _resume(h)
+
+        assert h.counter("success", "success") == 1  # Y만
+        assert self._held_back(h) == 0
+        assert h.record().recorded_success_combos == frozenset({_X, _Y})
+
+    def test_in_session_success_records_combos_before_finishing(self, tmp_path: Path):
+        """재시작이 게이트 결과 기록과 최종 결과 저장 사이에 와도 다시 기록되지 않도록,
+        성공을 기록한 조합(보류 제외)은 기록 직전에 실행 기록에 남는다."""
+        store = _SpyStore(tmp_path / "run-records")
+        h = _harness(tmp_path, store=store)
+        h.mac.gate_results = [[_combo_verdict(_X), _combo_verdict(_Y, promoted=False)]]
+        saved_combos: list[frozenset[tuple[str, int, str]]] = []
+        original_save = store.save
+
+        def _spy(record: RunRecord) -> None:
+            saved_combos.append(record.recorded_success_combos)
+            original_save(record)
+
+        store.save = _spy
+
+        _fire_weekly(h)
+
+        record = h.record()
+        assert record.recorded_success_combos == frozenset({_X})
+        assert frozenset({_X}) in saved_combos[:-1]  # 최종 결과 저장보다 먼저 남았다
+        assert h.counter("success", "success") == 1
+        assert self._held_back(h) == 1
+
+    def test_monthly_in_session_success_marks_the_run_sentinel(self, tmp_path: Path):
+        fire = datetime(2027, 2, 1, 6, 0, tzinfo=KST)
+        h = _harness(tmp_path, start=fire)
+
+        h.coordinator.fire(
+            run_kind="monthly", run_id=MONTHLY_RUN_ID, data_as_of=date(2027, 1, 31), fired_at=fire
+        )
+
+        assert h.record(MONTHLY_RUN_ID).recorded_success_combos == frozenset({_MONTHLY_SENTINEL})
+        assert h.counter("success", "success") == 1
+
+    @pytest.mark.parametrize(
+        ("recorded", "expected_success"),
+        [(frozenset({_MONTHLY_SENTINEL}), 0), (frozenset(), 1)],
+        ids=["already_recorded", "not_yet_recorded"],
+    )
+    def test_monthly_restart_during_post_processing_records_success_once(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        recorded: frozenset[tuple[str, int, str]],
+        expected_success: int,
+    ):
+        """plan.md §F M7 위험: 월간 후처리(보존 정책) 도중 재시작하면 성공 지표가 두 번
+        기록되던 경로. 보존 정책은 다시 수행하되 성공 지표는 1회뿐이다."""
+        from analyzer.orchestration import monthly_dispatch
+
+        retention_calls: list[object] = []
+        monkeypatch.setattr(
+            monthly_dispatch,
+            "apply_retention_for_combos",
+            lambda *args: retention_calls.append(args),
+        )
+        h = _harness(tmp_path, start=datetime(2027, 2, 1, 9, 0, tzinfo=KST))
+        _seed(
+            h,
+            run_id=MONTHLY_RUN_ID,
+            run_kind="monthly",
+            phase=RunPhase.POST_PROCESSING,
+            deadline=compute_deadline("monthly", date(2027, 2, 1)),
+            recorded_success_combos=recorded,
+        )
+
+        _resume(h)
+
+        assert h.counter("success", "success") == expected_success
+        assert len(retention_calls) == 1
+        record = h.record(MONTHLY_RUN_ID)
+        assert record.final_result is FinalResult.SUCCEEDED
+        assert record.recorded_success_combos == frozenset({_MONTHLY_SENTINEL})

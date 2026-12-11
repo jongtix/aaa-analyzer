@@ -65,6 +65,11 @@ SSH 실패(REQ-ATR-010)와 타임아웃(REQ-ATR-011)은 재시도하지 않고, 
 (OD-11)와 0이 아닌 종료코드(REQ-ATR-008)는 재시도한다."""
 
 
+MONTHLY_SUCCESS_COMBO: tuple[str, int, str] = ("all", 0, "all")
+"""REQ-ATT-015 전-조합 센티널. SPEC-ANALYZER-TRAIN-RECOVERY-001에서는 월간 논리 실행의
+성공 기록 여부를 실행 기록(`recorded_success_combos`)에 남기는 표식으로도 쓴다."""
+
+
 class MonthlyCampaignRunError(RuntimeError):
     """REQ-ATT-014: 월간 원격 캠페인 실행 실패.
 
@@ -84,11 +89,19 @@ def record_monthly_success(
     combos: Sequence[tuple[str, int, str]],
     run_id: str,
     time_fn: Callable[[], float],
+    record_success_metric: bool = True,
 ) -> None:
     """REQ-ATT-015/017: 성공 지표 기록 → 보존 정책. 정상 경로와
-    SPEC-ANALYZER-TRAIN-RECOVERY-001 회수 경로(REQ-ATR-006)가 같은 순서를 쓴다."""
+    SPEC-ANALYZER-TRAIN-RECOVERY-001 회수 경로(REQ-ATR-006)가 같은 순서를 쓴다.
+
+    `record_success_metric=False`: 이 논리 실행의 성공 지표를 이미 기록했다(보존 정책
+    도중 재시작 뒤 회수). 보존 정책만 다시 수행한다(REQ-ATR-021 "정확히 1회")."""
     # REQ-ATT-015: 전-조합 센티널 표기 — run-level 성공 기록.
-    metrics.record_success(market="all", horizon=0, algorithm="all", timestamp=time_fn())
+    if record_success_metric:
+        market, horizon, algorithm = MONTHLY_SUCCESS_COMBO
+        metrics.record_success(
+            market=market, horizon=horizon, algorithm=algorithm, timestamp=time_fn()
+        )
 
     # REQ-ATT-017: 보존 정책은 소환만 한다(PRESERVE) — 무결성 검증 실패
     # 시 apply_retention_for_combos()가 전파하는 ValueError는 그대로
