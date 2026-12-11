@@ -26,8 +26,9 @@ analyzer(NAS)는 MacBook에 직접 로컬 포트포워딩을 열 수 없으므�
 
 REQ-ATA-051은 SPEC-ANALYZER-TRAIN-RECOVERY-001 §0.3에서 일부 개정되었다:
 정상 경로(세션이 유지되는 실행)의 1차 완료 판정은 여전히 SSH 종료코드지만,
-원격 학습·캠페인 명령은 SSH 세션과 무관하게 남는 완료 기록을 함께 쓴다
-(REQ-ATR-004). 완료 기록을 판정 근거로 쓰는 쪽은 재시작 뒤 회수 경로뿐이다.
+원격 학습·캠페인 명령은 SSH 세션과 무관하게 남는 완료 기록을 함께 쓰고
+(REQ-ATR-004), 이 모듈은 재시작 뒤 회수 경로가 쓸 생존 판별 명령을 조립한다
+(REQ-ATR-005). 두 기록 모두 판정 근거로 쓰는 쪽은 회수 경로뿐이다.
 
 **원격 셸 고정(REQ-ATR-004, design.md §1.1)**: 학습·캠페인 명령은 맥북 로그인
 셸(zsh)이 아니라 `/bin/bash -c`가 해석한다. 파이프라인 직후 같은 문장에서
@@ -80,6 +81,11 @@ _REMOTE_SHELL = "/bin/bash"
 
 COMPLETION_RECORD_SUFFIX = ".exit"
 
+ANY_REMOTE_JOB_PATTERN = "[a]nalyzer[.]training[.](train|campaign|gate)"
+"""REQ-ATR-005 (1), design.md §5: 종류·출처와 무관한 원격 학습·캠페인·게이트.
+한 글자를 `[…]`로 감싸 판별 명령을 실행하는 셸의 인자(패턴 문자열 그대로)와는
+일치하지 않게 한다."""
+
 
 _DEFAULT_CONNECT_TIMEOUT_SECONDS = 15.0
 """paramiko 기본값(None=무기한 블로킹)은 REQ-ATA-021의 10초×6회 재시도 설계를
@@ -93,6 +99,10 @@ _CHANNEL_READ_CHUNK_BYTES = 4096
 
 class SshKeyPermissionError(RuntimeError):
     """SSH 프라이빗 키 파일의 mode가 600이 아니다(REQ-ATA-022)."""
+
+
+class RemoteLivenessCheckError(RuntimeError):
+    """생존 판별 명령이 "실행 중"(0)도 "없음"(1)도 아닌 결과로 끝났다."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,6 +414,32 @@ def parse_completion_record(text: str) -> int | None:
     if not stripped.isdigit():
         return None
     return int(stripped)
+
+
+def build_any_remote_job_alive_command() -> str:
+    """REQ-ATR-005 (1): 원격 학습·캠페인·게이트가 하나라도 실행 중인지 판별한다
+    (REQ-ATR-020용). 종료코드 0 = 실행 중, 1 = 없음."""
+    return f"pgrep -f '{ANY_REMOTE_JOB_PATTERN}'"
+
+
+def build_attempt_alive_command(attempt_id: str) -> str:
+    """REQ-ATR-005 (2): 특정 시도의 원격 작업(학습·캠페인·게이트)이 실행 중인지
+    판별한다(REQ-ATR-007용). 종료코드 0 = 실행 중, 1 = 없음.
+
+    패턴은 작은따옴표로 감싸고 첫 글자를 `[…]`로 감싼다(design.md §5). 끝의
+    공백은 표식의 경계다 — 조립된 명령에서 표식 뒤에는 항상 공백이 온다."""
+    validate_identifier(attempt_id, what="attempt_id")
+    return f"pgrep -f 'TRAIN_ATTEMPT_ID=[{attempt_id[0]}]{attempt_id[1:]} '"
+
+
+def interpret_liveness_exit_code(exit_code: int) -> bool:
+    """`pgrep` 종료코드를 해석한다. 0·1 밖의 값(오류, 명령 없음, 원격 실행
+    타임아웃의 -1)은 "없음"이 아니므로 예외로 알린다."""
+    if exit_code == 0:
+        return True
+    if exit_code == 1:
+        return False
+    raise RemoteLivenessCheckError(f"생존 판별 명령이 종료코드 {exit_code}로 끝났습니다")
 
 
 def build_remote_dispatch_command(

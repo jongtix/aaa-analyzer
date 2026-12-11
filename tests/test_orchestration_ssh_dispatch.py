@@ -19,11 +19,15 @@ import pytest
 from analyzer.orchestration.ssh_dispatch import (
     CommandResult,
     ParamikoSshConnection,
+    RemoteLivenessCheckError,
     SshKeyPermissionError,
+    build_any_remote_job_alive_command,
+    build_attempt_alive_command,
     build_remote_campaign_dispatch_command,
     build_remote_dispatch_command,
     completion_record_path,
     connect_with_retry,
+    interpret_liveness_exit_code,
     parse_completion_record,
     promote_staging_to_active,
     validate_private_key_permissions,
@@ -809,6 +813,37 @@ class TestBuildRemoteCampaignDispatchCommand:
 
         assert "TRAIN_ATTEMPT_ID=m-run-a2 MYSQL_HOST=127.0.0.1" in script
         assert "| tee /logs/analyzer/trainer_m-run-a2.log; " in script
+
+
+class TestLivenessCommands:
+    """REQ-ATR-005, design.md §5: 두 층 생존 판별 명령. 패턴은 작은따옴표로
+    감싸고 한 글자를 `[…]`로 감싸 판별 셸 자신과 일치하지 않게 한다."""
+
+    def test_any_remote_job_command_is_fixed(self):
+        assert (
+            build_any_remote_job_alive_command()
+            == "pgrep -f '[a]nalyzer[.]training[.](train|campaign|gate)'"
+        )
+
+    def test_attempt_command_brackets_first_character_and_ends_at_the_marker(self):
+        """끝의 공백은 표식 경계다 — `…-a1`이 `…-a12` 같은 다른 시도와 겹치지 않는다."""
+        assert (
+            build_attempt_alive_command("run777-a2") == "pgrep -f 'TRAIN_ATTEMPT_ID=[r]un777-a2 '"
+        )
+
+    def test_attempt_command_rejects_unsafe_attempt_id(self):
+        with pytest.raises(ValueError):
+            build_attempt_alive_command("run'777")
+
+    @pytest.mark.parametrize(("exit_code", "alive"), [(0, True), (1, False)])
+    def test_interprets_pgrep_exit_code(self, exit_code: int, alive: bool):
+        assert interpret_liveness_exit_code(exit_code) is alive
+
+    @pytest.mark.parametrize("exit_code", [2, 3, 127, -1])
+    def test_other_exit_codes_are_not_an_answer(self, exit_code: int):
+        """`pgrep` 오류·명령 없음·타임아웃은 "없음"이 아니다 — 판단을 호출자에게 넘긴다."""
+        with pytest.raises(RemoteLivenessCheckError):
+            interpret_liveness_exit_code(exit_code)
 
 
 class TestCompletionRecordFormat:

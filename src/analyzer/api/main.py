@@ -47,6 +47,7 @@ from analyzer.orchestration.gate_adapter import build_gate_promotion_fn, compute
 from analyzer.orchestration.manual_run import run_training
 from analyzer.orchestration.metrics import TrainingMetrics
 from analyzer.orchestration.monthly_dispatch import execute_monthly_campaign_run
+from analyzer.orchestration.run_record import make_attempt_id
 from analyzer.orchestration.scheduler import (
     DAILY_STALENESS_CHECK_JOB_ID,
     MONTHLY_OPTUNA_TUNING_JOB_ID,
@@ -126,6 +127,9 @@ def wire_weekly_retrain_job(
             config=config,
             metrics=metrics,
             data_as_of=data_as_of,
+            # SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5: 원래 시도의 게이트는
+            # 학습(run_training 기본 시도 번호 1)과 같은 시도 식별자로 표식한다.
+            attempt_id=make_attempt_id(run_id, 1),
             connection_factory=connection_factory,
         )
 
