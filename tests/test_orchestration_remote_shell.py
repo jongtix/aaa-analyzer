@@ -23,6 +23,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
@@ -125,7 +126,21 @@ def _neutralize_tunnel(command: str) -> str:
     return _TUNNEL_REGEX.sub("true", command)
 
 
-_COMMON = dict(
+class _CommonArgs(TypedDict):
+    """세 빌더(학습·캠페인·게이트)가 공통으로 받는 인자."""
+
+    calendar_code: str
+    cache_dir: Path
+    feature_code_version: str
+    db_tunnel_host: str
+    db_tunnel_key_path: Path
+    mysql_database: str
+    mysql_trainer_password: str
+    db_tunnel_local_port: int
+    db_tunnel_remote_port: int
+
+
+_COMMON: _CommonArgs = _CommonArgs(
     calendar_code="KRX",
     cache_dir=Path("/nonexistent/cache"),
     feature_code_version="v1",
@@ -149,7 +164,7 @@ def _attempt_command(rig: _Rig, kind: str, run_id: str, attempt_id: str) -> str:
             run_id=run_id,
             attempt_id=attempt_id,
             completion_record_dir=rig.done_dir,
-            **_COMMON,  # pyright: ignore[reportArgumentType]
+            **_COMMON,
         )
     else:
         command = build_remote_campaign_dispatch_command(
@@ -164,7 +179,7 @@ def _attempt_command(rig: _Rig, kind: str, run_id: str, attempt_id: str) -> str:
             run_id=run_id,
             attempt_id=attempt_id,
             completion_record_dir=rig.done_dir,
-            **_COMMON,  # pyright: ignore[reportArgumentType]
+            **_COMMON,
         )
     return _neutralize_tunnel(command)
 
@@ -178,7 +193,7 @@ def _gate_command(rig: _Rig, attempt_id: str) -> str:
             merged_to_active=True,
             mount_script_path=rig.mount_path,
             python_executable_path=rig.python_path,
-            **_COMMON,  # pyright: ignore[reportArgumentType]
+            **_COMMON,
         )
     )
 

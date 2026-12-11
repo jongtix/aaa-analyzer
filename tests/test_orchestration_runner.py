@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from typing import TypedDict, Unpack
 
 import pytest
 from prometheus_client import CollectorRegistry
@@ -779,13 +780,23 @@ class TestExecuteScheduledTrainingRunTraceIdPropagation:
         assert get_trace_id() is None
 
 
+class _AttemptOverrides(TypedDict, total=False):
+    attempt_number: int
+
+
 class TestAttemptWiring:
     """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-004/005: 정기 학습 디스패치는
     시도 식별자(`<run_id>-a<n>`)로 표식·trainer 로그·완료 기록을 남긴다. 시도
     번호를 넘기지 않으면 원래 시도(1)다 — 재시도 정책(M3)이 이 값을 넘긴다."""
 
-    def _run(self, tmp_path: Path, **overrides: object) -> _FakeConnection:
-        config = overrides.pop("config", None) or _make_config(tmp_path)
+    def _run(
+        self,
+        tmp_path: Path,
+        *,
+        config: AutomationConfig | None = None,
+        **overrides: Unpack[_AttemptOverrides],
+    ) -> _FakeConnection:
+        """`overrides`를 넘기지 않으면 `attempt_number` 기본값 경로를 그대로 탄다."""
         connection = _FakeConnection(
             exec_results=[CommandResult(exit_code=0), CommandResult(exit_code=0)]
         )
@@ -796,12 +807,12 @@ class TestAttemptWiring:
             horizon=5,
             algorithm="lightgbm",
             data_as_of=date(2026, 8, 11),
-            config=config,  # pyright: ignore[reportArgumentType]
+            config=config or _make_config(tmp_path),
             wol_sender=_FakeWolSender([True]),
             connection_factory=lambda: connection,
             metrics=TrainingMetrics(registry=CollectorRegistry()),
             sleep_fn=lambda _s: None,
-            **overrides,  # pyright: ignore[reportArgumentType]
+            **overrides,
         )
         return connection
 
