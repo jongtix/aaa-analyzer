@@ -450,3 +450,33 @@ class TestMonthlyAttemptWiring:
 
         assert "TRAIN_ATTEMPT_ID=monthly-run-1-a2 " in command
         assert str(tmp_path / "done" / "monthly-run-1-a2.exit") in command
+
+
+class TestFailureSignalSuppression:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-024: 코디네이터 경로의 월간 시도는 실패를
+    예외로만 알리고 실패 신호는 남기지 않는다."""
+
+    def test_failure_raises_without_signal(self, tmp_path: Path):
+        registry = CollectorRegistry()
+        connection = _FakeConnection(exec_results=[CommandResult(exit_code=1)])
+
+        with pytest.raises(MonthlyCampaignRunError) as raised:
+            execute_monthly_campaign_run(
+                run_id="monthly-run-s1",
+                data_as_of=date(2026, 9, 1),
+                config=_make_config(tmp_path),
+                wol_sender=_FakeWolSender([True]),
+                connection_factory=lambda: connection,
+                metrics=TrainingMetrics(registry=registry),
+                combos=(),
+                sleep_fn=lambda _s: None,
+                emit_failure_signal=False,
+            )
+
+        assert raised.value.reason == "exit"
+        assert (
+            registry.get_sample_value(
+                TRAINING_RUN_TOTAL_NAME, {"stage": "monthly_tuning", "outcome": "failure"}
+            )
+            is None
+        )

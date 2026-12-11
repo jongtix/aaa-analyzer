@@ -44,13 +44,23 @@ class TrainingRunFailure:
     run_id: str
 
 
-def handle_training_run_failure(failure: TrainingRunFailure, metrics: TrainingMetrics) -> None:
+def handle_training_run_failure(
+    failure: TrainingRunFailure,
+    metrics: TrainingMetrics,
+    *,
+    emit_failure_signal: bool = True,
+) -> None:
     """REQ-ATA-060/061: 실패 유형과 무관하게 동일한 통합 경로를 실행한다.
 
     1. 구조화된 로그 기록(`stage`/`run_id`/`message`).
     2. Prometheus 알람 트리거 시그널 발행(`metrics.record_failure`) — 기존
        텔레그램/vmalert 경로가 이 시그널을 소비해 08:00 KST 알림을 트리거한다
        (알림 발송 자체는 이 SPEC의 스코프 밖, REQ-ATA-094).
+
+    `emit_failure_signal=False`(SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-023/024):
+    회수 코디네이터가 이 실패를 재시도할지 정하는 경로다. 로그만 남기고 2번 신호는
+    남기지 않는다 — 중간 실패(`retry_scheduled`)인지 최종 실패(`failure`)인지는
+    코디네이터가 정해 정확히 1회 기록한다.
     """
     logger.error(
         "training run failure stage=%s run_id=%s message=%s",
@@ -58,4 +68,5 @@ def handle_training_run_failure(failure: TrainingRunFailure, metrics: TrainingMe
         failure.run_id,
         failure.message,
     )
-    metrics.record_failure(stage=failure.stage)
+    if emit_failure_signal:
+        metrics.record_failure(stage=failure.stage)

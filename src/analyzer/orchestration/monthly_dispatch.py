@@ -114,18 +114,27 @@ def _ignore_stage(phase: RunPhase, job_kind: str | None) -> None:
 
 
 def _fail(
-    metrics: TrainingMetrics, run_id: str, message: str, reason: MonthlyFailureReason
+    metrics: TrainingMetrics,
+    run_id: str,
+    message: str,
+    reason: MonthlyFailureReason,
+    *,
+    emit_failure_signal: bool,
 ) -> NoReturn:
     """REQ-ATT-014: 실패 로그 기록 + `metrics.record_failure()` 직접 호출 +
     `MonthlyCampaignRunError` 재발생 — `handle_training_run_failure()`를
-    경유하지 않는 대체 실패 경로."""
+    경유하지 않는 대체 실패 경로.
+
+    `emit_failure_signal=False`(SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-023/024)면
+    신호 없이 예외만 던진다. 회수 코디네이터가 `reason`으로 신호를 정한다."""
     _logger.error(
         "monthly campaign run failure run_id=%s message=%s",
         run_id,
         message,
         extra={"stage_marker": True},
     )
-    metrics.record_failure(stage=_FAILURE_STAGE)
+    if emit_failure_signal:
+        metrics.record_failure(stage=_FAILURE_STAGE)
     raise MonthlyCampaignRunError(message, reason=reason)
 
 
@@ -147,6 +156,7 @@ def execute_monthly_campaign_run(
     time_fn: Callable[[], float] = time.time,
     attempt_number: int = 1,
     stage_listener: StageListener | None = None,
+    emit_failure_signal: bool = True,
 ) -> None:
     """월간 원격 캠페인 CLI를 SSH로 직접 디스패치하고 종료코드로 성공/실패를
     판정한다(REQ-ATT-013/014/015).
@@ -160,6 +170,9 @@ def execute_monthly_campaign_run(
 
     `stage_listener`(같은 SPEC REQ-ATR-001): 캠페인 디스패치 직전과 후처리(성공 지표·
     보존 정책) 직전에 진행 단계를 알린다.
+
+    `emit_failure_signal`(같은 SPEC REQ-ATR-023/024): `False`면 실패를
+    `MonthlyCampaignRunError.reason`으로만 알리고 실패 신호는 남기지 않는다.
     """
     notify = stage_listener if stage_listener is not None else _ignore_stage
     attempt_id = make_attempt_id(run_id, attempt_number)
@@ -169,7 +182,13 @@ def execute_monthly_campaign_run(
             wol_sender, config.target_mac_address, max_retries=wol_max_retries
         )
         if not wol_result.success:
-            _fail(metrics, run_id, wol_result.error or "WoL 매직패킷 송신 실패", "wol")
+            _fail(
+                metrics,
+                run_id,
+                wol_result.error or "WoL 매직패킷 송신 실패",
+                "wol",
+                emit_failure_signal=emit_failure_signal,
+            )
 
         sleep_fn(wol_wait_seconds)
 
@@ -181,7 +200,13 @@ def execute_monthly_campaign_run(
             sleep_fn=sleep_fn,
         )
         if not connected:
-            _fail(metrics, run_id, f"SSH 연결 {ssh_max_retries}회 재시도 실패", "ssh")
+            _fail(
+                metrics,
+                run_id,
+                f"SSH 연결 {ssh_max_retries}회 재시도 실패",
+                "ssh",
+                emit_failure_signal=emit_failure_signal,
+            )
 
         try:
             command = build_remote_campaign_dispatch_command(
@@ -223,11 +248,21 @@ def execute_monthly_campaign_run(
 
             if result.timed_out:
                 _fail(
-                    metrics, run_id, f"{config.monthly_timeout_seconds}초 타임아웃 초과", "timeout"
+                    metrics,
+                    run_id,
+                    f"{config.monthly_timeout_seconds}초 타임아웃 초과",
+                    "timeout",
+                    emit_failure_signal=emit_failure_signal,
                 )
 
             if result.exit_code != 0:
-                _fail(metrics, run_id, f"월간 캠페인 종료코드 {result.exit_code}", "exit")
+                _fail(
+                    metrics,
+                    run_id,
+                    f"월간 캠페인 종료코드 {result.exit_code}",
+                    "exit",
+                    emit_failure_signal=emit_failure_signal,
+                )
 
             notify(RunPhase.POST_PROCESSING, None)
             record_monthly_success(

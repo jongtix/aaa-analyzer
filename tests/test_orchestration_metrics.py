@@ -333,3 +333,26 @@ class TestPrometheusScrapeSmoke:
 
         assert TRAINING_RUN_TOTAL_NAME not in default_output
         assert TRAINING_RUN_TOTAL_NAME in isolated_output
+
+
+class TestTrainingMetricsRecoverySignals:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §12: 중간 실패와 회수 성공 신호."""
+
+    def test_retry_scheduled_keeps_stage_and_is_not_a_failure(self):
+        registry = CollectorRegistry()
+        metrics = TrainingMetrics(registry=registry)
+
+        metrics.record_retry_scheduled(stage="training")
+
+        assert (
+            registry.get_sample_value(
+                TRAINING_RUN_TOTAL_NAME, {"stage": "training", "outcome": "retry_scheduled"}
+            )
+            == 1.0
+        )
+        assert (
+            registry.get_sample_value(
+                TRAINING_RUN_TOTAL_NAME, {"stage": "training", "outcome": "failure"}
+            )
+            is None
+        )

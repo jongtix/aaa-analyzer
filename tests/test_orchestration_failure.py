@@ -95,3 +95,24 @@ class TestHandleTrainingRunFailure:
             TRAINING_RUN_TOTAL_NAME, {"stage": "wol", "outcome": "failure"}
         )
         assert value == 2.0
+
+
+class TestFailureSignalSuppression:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-023/024: 회수 코디네이터가 실패 신호를
+    직접 정하는 경로에서는 로그만 남기고 계측 신호를 남기지 않는다."""
+
+    def test_logs_without_metric_when_signal_is_not_emitted(self, caplog: pytest.LogCaptureFixture):
+        registry = CollectorRegistry()
+        metrics = TrainingMetrics(registry=registry)
+        failure = TrainingRunFailure(stage="training", message="종료코드 1", run_id="run-9")
+
+        with caplog.at_level(logging.ERROR, logger="analyzer.orchestration.failure"):
+            handle_training_run_failure(failure, metrics, emit_failure_signal=False)
+
+        assert any("run-9" in record.message for record in caplog.records)
+        assert (
+            registry.get_sample_value(
+                TRAINING_RUN_TOTAL_NAME, {"stage": "training", "outcome": "failure"}
+            )
+            is None
+        )

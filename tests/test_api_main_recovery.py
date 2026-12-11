@@ -174,8 +174,11 @@ class TestRecordedWeeklyFire:
             calls.append(kwargs)
             return RunOutcome(success=True, promoted=True)
 
+        gate_signal_flags: list[object] = []
+
         def _fake_gate(**kwargs: object):
             gate_attempts.append(str(kwargs["attempt_id"]))
+            gate_signal_flags.append(kwargs.get("emit_failure_signal", True))
             return lambda _m: {}
 
         monkeypatch.setattr(main_module, "run_training", _fake_run_training)
@@ -202,6 +205,9 @@ class TestRecordedWeeklyFire:
         assert calls[0]["stage_listener"] is not None
         assert calls[0]["params_from_active_meta"] == config.active_models_root
         assert gate_attempts == [f"{run_id}-a1"]
+        # design.md §12: 코디네이터 경로의 실패 신호는 코디네이터만 남긴다.
+        assert calls[0]["emit_failure_signal"] is False
+        assert gate_signal_flags == [False]
         record = RunRecordStore(record_dir).load(run_id)
         assert record is not None
         assert record.final_result is FinalResult.SUCCEEDED
@@ -387,6 +393,7 @@ class TestMonthlyRecordedFire:
         assert len(calls) == 1
         assert calls[0]["attempt_number"] == 1
         assert calls[0]["stage_listener"] is not None
+        assert calls[0]["emit_failure_signal"] is False
         record = RunRecordStore(record_dir).load(str(calls[0]["run_id"]))
         assert record is not None
         assert record.final_result is FinalResult.SUCCEEDED

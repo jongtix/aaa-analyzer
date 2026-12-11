@@ -839,3 +839,55 @@ class TestAttemptWiring:
         dispatch_command = self._run(tmp_path).executed_commands[0]
 
         assert ".exit" not in dispatch_command
+
+
+class TestFailureSignalSuppression:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-024: 코디네이터 경로의 시도는 실패를
+    결과로만 돌려주고, 실패 신호는 남기지 않는다(최종 여부는 코디네이터가 정한다)."""
+
+    @pytest.mark.parametrize(
+        ("wol_ok", "connect_failures", "result", "stage"),
+        [
+            (False, 0, CommandResult(exit_code=0), "wol"),
+            (True, 6, CommandResult(exit_code=0), "ssh"),
+            (True, 0, CommandResult(exit_code=-1, timed_out=True), "timeout"),
+            (True, 0, CommandResult(exit_code=1), "training"),
+        ],
+        ids=["wol", "ssh", "timeout", "training"],
+    )
+    def test_failure_is_returned_without_signal(
+        self,
+        tmp_path: Path,
+        wol_ok: bool,
+        connect_failures: int,
+        result: CommandResult,
+        stage: str,
+    ):
+        registry = CollectorRegistry()
+        connection = _FakeConnection(
+            connect_should_fail_times=connect_failures, exec_results=[result]
+        )
+
+        outcome = execute_scheduled_training_run(
+            run_kind="weekly",
+            run_id="run-s1",
+            market="all",
+            horizon=0,
+            algorithm="all",
+            data_as_of=date(2026, 11, 28),
+            config=_make_config(tmp_path),
+            wol_sender=_FakeWolSender([wol_ok] * 3),
+            connection_factory=lambda: connection,
+            metrics=TrainingMetrics(registry=registry),
+            sleep_fn=lambda _s: None,
+            emit_failure_signal=False,
+        )
+
+        assert outcome.failure is not None
+        assert outcome.failure.stage == stage
+        assert (
+            registry.get_sample_value(
+                TRAINING_RUN_TOTAL_NAME, {"stage": stage, "outcome": "failure"}
+            )
+            is None
+        )

@@ -178,6 +178,7 @@ def build_gate_promotion_fn(
     ssh_max_retries: int = 6,
     ssh_retry_interval_seconds: float = 10.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    emit_failure_signal: bool = True,
 ) -> Callable[[bool], Mapping[tuple[str, int, str], PromotionVerdict]]:
     """REQ-ATG-007: `promotion_gate_fn` 어댑터 팩토리 — `runner.py`의 기존
     훅 계약(`Callable[[bool], Mapping[tuple[str,int,str], PromotionVerdict]]`)을
@@ -190,10 +191,19 @@ def build_gate_promotion_fn(
     `attempt_id`(SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5): 이 게이트가 속한
     시도의 식별자. 학습 → 승격 → 게이트 사슬에서는 학습과 같은 시도 식별자이고,
     게이트만 다시 실행하는 시도는 그 시도의 식별자를 받는다.
+
+    `emit_failure_signal`(같은 SPEC REQ-ATR-010/011/023/024): `False`면 실패를 예외
+    종류(`GateSshFailure`·`GateTimeoutFailure`·`GatePromotionFailure`)로만 알리고
+    `stage="promotion_gate"` 신호를 남기지 않는다. 회수 코디네이터가 그 예외로
+    최종 신호(`ssh`·`timeout`·횟수 소진의 `promotion_gate`)나 중간 신호를 정한다.
     """
     effective_timeout = (
         timeout_seconds if timeout_seconds is not None else resolve_gate_timeout_seconds()
     )
+
+    def _signal_failure() -> None:
+        if emit_failure_signal:
+            metrics.record_failure(stage="promotion_gate")
 
     def _promotion_gate_fn(
         merged_to_active: bool,
@@ -212,7 +222,7 @@ def build_gate_promotion_fn(
                 config.ssh_host,
                 config.ssh_port,
             )
-            metrics.record_failure(stage="promotion_gate")
+            _signal_failure()
             raise GateSshFailure(f"게이트 SSH 연결 {ssh_max_retries}회 재시도 실패")
 
         try:
@@ -248,7 +258,7 @@ def build_gate_promotion_fn(
                     effective_timeout,
                     captured_lines[-_CAPTURED_LINES_LOG_TAIL:],
                 )
-                metrics.record_failure(stage="promotion_gate")
+                _signal_failure()
                 raise GateTimeoutFailure(f"게이트 원격 실행 {effective_timeout}초 타임아웃 초과")
 
             if result.exit_code != 0:
@@ -257,20 +267,20 @@ def build_gate_promotion_fn(
                     result.exit_code,
                     captured_lines[-_CAPTURED_LINES_LOG_TAIL:],
                 )
-                metrics.record_failure(stage="promotion_gate")
+                _signal_failure()
                 raise GatePromotionFailure(f"게이트 CLI 비정상 종료코드 {result.exit_code}")
 
             raw_json = _extract_last_valid_json_line(captured_lines)
             if raw_json is None:
                 logger.error("gate stdout JSON parse failed raw_output=%s", captured_lines)
-                metrics.record_failure(stage="promotion_gate")
+                _signal_failure()
                 raise GatePromotionFailure("게이트 stdout JSON 파싱 실패")
 
             try:
                 return deserialize_verdicts(raw_json)
             except (KeyError, ValueError, TypeError) as exc:
                 logger.error("gate verdict deserialize failed error=%s raw=%s", exc, raw_json)
-                metrics.record_failure(stage="promotion_gate")
+                _signal_failure()
                 raise GatePromotionFailure(f"verdict 역직렬화 실패: {exc}") from exc
         finally:
             connection.close()

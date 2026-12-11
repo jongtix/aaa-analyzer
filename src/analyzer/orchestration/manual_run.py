@@ -44,6 +44,7 @@ def run_training(
     params_from_active_meta: Path | None = None,
     attempt_number: int = 1,
     stage_listener: StageListener | None = None,
+    emit_failure_signal: bool = True,
 ) -> RunOutcome:
     """설정 로딩 이후의 배선(WoL sender·SSH 연결 팩토리)을 담당한다.
 
@@ -68,6 +69,8 @@ def run_training(
     `attempt_number`·`stage_listener`(SPEC-ANALYZER-TRAIN-RECOVERY-001): 주간 cron
     재시도가 시도 번호와 진행 단계 알림을 넘기는 자리다. CLI(`main()`)는 넘기지 않으며
     새 CLI 인자도 없다 — 회수·재시도는 이 CLI를 쓰지 않는다(REQ-ATR-018).
+    `emit_failure_signal`도 같은 재시도 경로가 끄는 자리다(design.md §12 — 실패 신호는
+    코디네이터가 남긴다). CLI는 기본값(`True`)으로 기존처럼 실패 신호를 남긴다.
     """
     wol_sender = UdpBroadcastWolSender()
 
@@ -95,6 +98,7 @@ def run_training(
         params_from_active_meta=params_from_active_meta,
         attempt_number=attempt_number,
         stage_listener=stage_listener,
+        emit_failure_signal=emit_failure_signal,
     )
 
 

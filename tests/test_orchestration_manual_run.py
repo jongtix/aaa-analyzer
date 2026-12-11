@@ -269,6 +269,46 @@ class TestRunTraining:
 
         assert captured["params_from_active_meta"] is None
 
+    @pytest.mark.parametrize("emit", [True, False], ids=["default", "coordinator"])
+    def test_forwards_failure_signal_choice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, emit: bool
+    ):
+        """SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §12: 기본은 기존처럼 실패 신호를
+        남기고(`True`), 회수 코디네이터는 끈 채로 넘긴다."""
+        config = _make_config(tmp_path)
+        captured: dict = {}
+
+        def fake_execute(**kwargs):
+            captured.update(kwargs)
+            return RunOutcome(success=True, promoted=True)
+
+        monkeypatch.setattr(manual_run, "execute_scheduled_training_run", fake_execute)
+        if emit:
+            manual_run.run_training(
+                run_kind="weekly",
+                market="all",
+                horizon=0,
+                algorithm="all",
+                config=config,
+                metrics=TrainingMetrics(registry=CollectorRegistry()),
+                run_id="run-7",
+                data_as_of=date(2026, 11, 28),
+            )
+        else:
+            manual_run.run_training(
+                run_kind="weekly",
+                market="all",
+                horizon=0,
+                algorithm="all",
+                config=config,
+                metrics=TrainingMetrics(registry=CollectorRegistry()),
+                run_id="run-7",
+                data_as_of=date(2026, 11, 28),
+                emit_failure_signal=False,
+            )
+
+        assert captured["emit_failure_signal"] is emit
+
     def test_returns_failure_outcome_unmodified(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):

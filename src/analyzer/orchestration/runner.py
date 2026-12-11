@@ -139,6 +139,7 @@ def execute_scheduled_training_run(
     params_from_active_meta: Path | None = None,
     attempt_number: int = 1,
     stage_listener: StageListener | None = None,
+    emit_failure_signal: bool = True,
 ) -> RunOutcome:
     """REQ-ATA-010~062: WoL → 30초 대기(REQ-ATA-020) → SSH 연결(재시도 포함) →
     원격 디스패치(터널 수립 내장) → 완료 감지(종료코드) → 프로모션/실패처리까지
@@ -177,6 +178,11 @@ def execute_scheduled_training_run(
     `stage_listener`(같은 SPEC REQ-ATR-001): 원격 학습 디스패치 직전, 승격 복사
     직전, 게이트 호출 직전에 진행 단계를 알린다. 실행 기록 갱신은 호출자의 몫이며,
     이 함수의 판정·기록 순서는 바뀌지 않는다.
+
+    `emit_failure_signal`(같은 SPEC REQ-ATR-023/024): `False`면 실패를 `RunOutcome`으로만
+    돌려주고 실패 신호는 남기지 않는다. 회수 코디네이터가 재시도 여부를 정한 뒤
+    중간 실패(`retry_scheduled`) 또는 최종 실패(`failure`)를 1회 기록한다. 게이트 실패
+    신호는 `promotion_gate_fn`을 만든 쪽(`build_gate_promotion_fn`)이 따로 정한다.
     """
     notify = stage_listener if stage_listener is not None else _ignore_stage
     attempt_id = make_attempt_id(run_id, attempt_number)
@@ -196,7 +202,7 @@ def execute_scheduled_training_run(
             failure = TrainingRunFailure(
                 stage="wol", message=wol_result.error or "WoL 매직패킷 송신 실패", run_id=run_id
             )
-            handle_training_run_failure(failure, metrics)
+            handle_training_run_failure(failure, metrics, emit_failure_signal=emit_failure_signal)
             return RunOutcome(success=False, failure=failure)
 
         sleep_fn(wol_wait_seconds)  # REQ-ATA-020
@@ -212,7 +218,7 @@ def execute_scheduled_training_run(
             failure = TrainingRunFailure(
                 stage="ssh", message=f"SSH 연결 {ssh_max_retries}회 재시도 실패", run_id=run_id
             )
-            handle_training_run_failure(failure, metrics)
+            handle_training_run_failure(failure, metrics, emit_failure_signal=emit_failure_signal)
             return RunOutcome(success=False, failure=failure)
 
         timeout_seconds = (
@@ -271,7 +277,9 @@ def execute_scheduled_training_run(
                 failure = TrainingRunFailure(
                     stage="timeout", message=f"{timeout_seconds}초 타임아웃 초과", run_id=run_id
                 )
-                handle_training_run_failure(failure, metrics)
+                handle_training_run_failure(
+                    failure, metrics, emit_failure_signal=emit_failure_signal
+                )
                 return RunOutcome(success=False, failure=failure)
 
             if result.exit_code != 0:
@@ -280,7 +288,9 @@ def execute_scheduled_training_run(
                     message=f"학습 스크립트 종료코드 {result.exit_code}",
                     run_id=run_id,
                 )
-                handle_training_run_failure(failure, metrics)
+                handle_training_run_failure(
+                    failure, metrics, emit_failure_signal=emit_failure_signal
+                )
                 return RunOutcome(success=False, failure=failure)
 
             # plan.md §B.5(D6): 이 지점에 도달했다는 것 자체가 SSH 종료코드 0을
