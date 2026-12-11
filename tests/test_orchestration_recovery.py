@@ -257,9 +257,15 @@ class _FakeWol:
     def __init__(self, mac: _FakeMac, *, fails: bool = False) -> None:
         self._mac = mac
         self.fails = fails
+        self.sends = 0
+        self.failing_sends: range | None = None
+        """설정하면 몇 번째 송신(1부터)이 실패할지를 이 범위로 정한다."""
 
     def send(self, mac_address: str) -> bool:
+        self.sends += 1
         self._mac.events.append(("wol", self._mac.clock.now.isoformat()))
+        if self.failing_sends is not None:
+            return self.sends not in self.failing_sends
         return not self.fails
 
 
@@ -600,6 +606,27 @@ class TestRecoveryOnStartup:
 
         assert h.mac.count("promote") == 1
         assert _remote_work(h) == ["gate"]
+
+    @pytest.mark.parametrize("phase", [RunPhase.REMOTE_RUNNING, RunPhase.PROMOTING])
+    def test_post_success_check_failure_reruns_gate_only(self, tmp_path: Path, phase: RunPhase):
+        """REQ-ATR-006/009: 회수 후처리의 원격 확인이 실패하면 학습이 아니라 게이트만
+        다시 실행한다. 판정용 WoL은 통과하고 후처리용 WoL(재시도 3회)만 실패시킨다."""
+        h = _harness(tmp_path)
+        _seed(h, phase=phase)
+        h.mac.completion[f"{RUN_ID}-a1"] = "0"
+        h.mac.staging_present = True
+        # REMOTE_RUNNING은 판정(1회) 뒤 후처리, PROMOTING은 바로 후처리다.
+        first_post_send = 2 if phase is RunPhase.REMOTE_RUNNING else 1
+        h.wol.failing_sends = range(first_post_send, first_post_send + 3)
+
+        _resume(h)
+
+        assert "train" not in _remote_work(h)
+        assert _remote_work(h) == ["gate"]
+        assert h.mac.count("promote") == 1
+        assert h.record().attempt_count == 2  # OD-8: 게이트만 재실행해도 1회
+        assert h.outcomes("retry_scheduled") == {"promotion_gate": 1.0}
+        assert h.record().final_result is FinalResult.SUCCEEDED
 
     def test_monthly_success_runs_post_processing_only(self, tmp_path: Path):
         h = _harness(tmp_path, start=datetime(2027, 2, 1, 9, 0, tzinfo=KST))

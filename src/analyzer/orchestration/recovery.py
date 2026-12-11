@@ -520,7 +520,17 @@ class RecoveryCoordinator:
         self._metrics.record_retry_scheduled(stage=failed_stage)
         next_attempt = self._now() + RETRY_INTERVAL
         phase = RunPhase.GATE_RETRY_PENDING if gate_only else RunPhase.RETRY_PENDING
-        self._update(run, phase=phase, next_attempt_at=next_attempt)
+        remote_job = run.record.remote_job
+        if gate_only and (remote_job is None or remote_job.kind != "gate"):
+            # 다음 디스패치 종류는 `remote_job.kind`로 정해진다(`_next_dispatch_is_gate_only`).
+            # 회수 후처리의 원격 확인이 게이트 전에 실패하면 마지막 작업이 아직 학습으로
+            # 남아 있으므로, 단계와 같은 저장에서 게이트로 바꿔 재학습을 막는다(REQ-ATR-009).
+            remote_job = RemoteJob(
+                kind="gate",
+                attempt_number=run.record.attempt_count,
+                dispatched_at=remote_job.dispatched_at if remote_job else self._now(),
+            )
+        self._update(run, phase=phase, next_attempt_at=next_attempt, remote_job=remote_job)
         self._log(run, "training run retry scheduled phase=%s at=%s", phase.value, next_attempt)
         return next_attempt
 
