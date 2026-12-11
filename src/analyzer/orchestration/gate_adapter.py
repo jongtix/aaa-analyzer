@@ -64,6 +64,15 @@ class GatePromotionFailure(RuntimeError):
     `metrics.record_failure(stage="promotion_gate")` 직접 호출 이후 발생한다."""
 
 
+class GateSshFailure(GatePromotionFailure):
+    """게이트 SSH 연결이 재시도를 모두 소진했다. SPEC-ANALYZER-TRAIN-RECOVERY-001
+    REQ-ATR-010: 맥북 부재 신호이므로 재시도하지 않는다 — 다른 게이트 실패와 구분한다."""
+
+
+class GateTimeoutFailure(GatePromotionFailure):
+    """게이트 원격 실행이 타임아웃됐다. REQ-ATR-011: 자동 재시도 대상이 아니다."""
+
+
 def build_gate_remote_command(
     *,
     active_models_root: Path,
@@ -204,7 +213,7 @@ def build_gate_promotion_fn(
                 config.ssh_port,
             )
             metrics.record_failure(stage="promotion_gate")
-            raise GatePromotionFailure(f"게이트 SSH 연결 {ssh_max_retries}회 재시도 실패")
+            raise GateSshFailure(f"게이트 SSH 연결 {ssh_max_retries}회 재시도 실패")
 
         try:
             command = build_gate_remote_command(
@@ -240,7 +249,7 @@ def build_gate_promotion_fn(
                     captured_lines[-_CAPTURED_LINES_LOG_TAIL:],
                 )
                 metrics.record_failure(stage="promotion_gate")
-                raise GatePromotionFailure(f"게이트 원격 실행 {effective_timeout}초 타임아웃 초과")
+                raise GateTimeoutFailure(f"게이트 원격 실행 {effective_timeout}초 타임아웃 초과")
 
             if result.exit_code != 0:
                 logger.error(

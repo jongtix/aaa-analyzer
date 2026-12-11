@@ -21,6 +21,7 @@ from analyzer.common.trace import new_trace_id
 from analyzer.orchestration.config import AutomationConfig, get_automation_config
 from analyzer.orchestration.metrics import TrainingMetrics
 from analyzer.orchestration.promotion_gate import PromotionVerdict
+from analyzer.orchestration.run_record import StageListener
 from analyzer.orchestration.runner import RunKind, RunOutcome, execute_scheduled_training_run
 from analyzer.orchestration.ssh_dispatch import ParamikoSshConnection
 from analyzer.orchestration.wol import UdpBroadcastWolSender
@@ -41,6 +42,8 @@ def run_training(
     promotion_gate_fn: Callable[[bool], Mapping[tuple[str, int, str], PromotionVerdict]]
     | None = None,
     params_from_active_meta: Path | None = None,
+    attempt_number: int = 1,
+    stage_listener: StageListener | None = None,
 ) -> RunOutcome:
     """설정 로딩 이후의 배선(WoL sender·SSH 연결 팩토리)을 담당한다.
 
@@ -61,6 +64,10 @@ def run_training(
 
     `params_from_active_meta`(REQ-ATG-011 배선 결손 수정, 하위 호환 기본값
     `None`): 지정되면 `execute_scheduled_training_run()`에 그대로 전달된다.
+
+    `attempt_number`·`stage_listener`(SPEC-ANALYZER-TRAIN-RECOVERY-001): 주간 cron
+    재시도가 시도 번호와 진행 단계 알림을 넘기는 자리다. CLI(`main()`)는 넘기지 않으며
+    새 CLI 인자도 없다 — 회수·재시도는 이 CLI를 쓰지 않는다(REQ-ATR-018).
     """
     wol_sender = UdpBroadcastWolSender()
 
@@ -86,6 +93,8 @@ def run_training(
         metrics=metrics,
         promotion_gate_fn=promotion_gate_fn,
         params_from_active_meta=params_from_active_meta,
+        attempt_number=attempt_number,
+        stage_listener=stage_listener,
     )
 
 
