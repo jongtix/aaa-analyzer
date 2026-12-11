@@ -11,7 +11,8 @@ acceptance.md §D):
 - ``aaa_analyzer_training_run_total{stage, outcome}`` (Counter) — 학습 실행
   결과 카운터. ``stage``: ``wol|ssh|training|timeout|success``.
   ``outcome``: ``success|failure``. SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §12가
-  ``retry_scheduled``(재시도가 남은 중간 실패)를 더한다.
+  ``retry_scheduled``(재시도가 남은 중간 실패)와 ``recovered``(``stage="recovery"``,
+  회수·재시도를 거친 최종 성공)를 더한다.
 - ``aaa_analyzer_training_run_last_success_timestamp_seconds{market, horizon,
   algorithm}`` (Gauge) — 마지막 성공 학습 실행의 Unix epoch 초. 정체
   (staleness) 감지의 입력.
@@ -109,6 +110,12 @@ class TrainingMetrics:
         실패만 `outcome="failure"`로 남겨 `AnalyzerTrainingRunFailed`가 중간 실패에
         발화하지 않게 한다(REQ-ATR-023)."""
         self.training_run_total.labels(stage=stage, outcome="retry_scheduled").inc()
+
+    def record_recovered(self) -> None:
+        """SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §12: 회수·재시도를 거친 최종 성공.
+        기존 성공 기록(`record_success`)에 더해 논리 실행당 1회 남긴다 — 정보성 알림
+        `AnalyzerTrainingRecovered`의 입력이다."""
+        self.training_run_total.labels(stage="recovery", outcome="recovered").inc()
 
     def record_staleness(
         self, *, market: str, horizon: int, algorithm: str, is_stale: bool

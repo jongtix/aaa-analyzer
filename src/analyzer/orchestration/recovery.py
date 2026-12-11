@@ -442,7 +442,7 @@ class RecoveryCoordinator:
         except Exception as exc:
             return self._after_gate_exception(run, exc)
         if outcome.success:
-            return self._finish(run, FinalResult.SUCCEEDED)
+            return self._finish(run, FinalResult.SUCCEEDED, recovered=attempt_number > 1)
         stage = outcome.failure.stage if outcome.failure is not None else "training"
         if stage == "ssh":
             return self._finish(run, FinalResult.GAVE_UP_SSH, failure_stage="ssh")
@@ -489,9 +489,9 @@ class RecoveryCoordinator:
                     exc_info=exc,
                     extra={"run_id": record.run_id, "attempt": attempt_number},
                 )
-                return self._finish(run, FinalResult.SUCCEEDED)
+                return self._finish(run, FinalResult.SUCCEEDED, recovered=attempt_number > 1)
             return self._after_gate_exception(run, exc)
-        return self._finish(run, FinalResult.SUCCEEDED)
+        return self._finish(run, FinalResult.SUCCEEDED, recovered=attempt_number > 1)
 
     def _schedule_retry(self, run: _Run, *, gate_only: bool, failed_stage: str) -> datetime:
         """REQ-ATR-008/012: 남은 횟수가 있으면 실패 확인 시각 + 15분에 예약한다.
@@ -596,7 +596,8 @@ class RecoveryCoordinator:
         except Exception as exc:
             return self._after_gate_exception(run, exc)
         record_gate_verdicts(self._metrics, verdicts, run_id=record.run_id, time_fn=self._time_fn)
-        return self._finish(run, FinalResult.SUCCEEDED)
+        # 회수(재시작 뒤 후처리)나 게이트만 재실행한 시도만 이 길로 온다.
+        return self._finish(run, FinalResult.SUCCEEDED, recovered=True)
 
     def _monthly_post_processing(self, run: _Run) -> datetime:
         """REQ-ATR-006 월간: 성공 지표 → 보존 정책. 월간 마감은 적용하지 않는다(OD-23)."""
@@ -615,7 +616,7 @@ class RecoveryCoordinator:
                 exc_info=True,
                 extra={"run_id": run.record.run_id, "attempt": run.record.attempt_count},
             )
-        return self._finish(run, FinalResult.SUCCEEDED)
+        return self._finish(run, FinalResult.SUCCEEDED, recovered=True)
 
     # ------------------------------------------------------------------ 원격 확인
 
@@ -667,11 +668,23 @@ class RecoveryCoordinator:
     # 여기서만, 중간 실패 신호(`retry_scheduled`)는 `_schedule_retry()`에서만 남긴다
     # (design.md §12, REQ-ATR-023/024).
     def _finish(
-        self, run: _Run, result: FinalResult, *, failure_stage: str | None = None
+        self,
+        run: _Run,
+        result: FinalResult,
+        *,
+        failure_stage: str | None = None,
+        recovered: bool = False,
     ) -> datetime:
+        """`recovered`: 회수·재시도를 거친 성공(design.md §12). 첫 시도가 세션 안에서
+        성공한 경우는 `False`다 — 그 경로의 성공 기록은 이 SPEC 이전과 같다(REQ-ATR-024).
+
+        최종 결과를 먼저 저장하고 신호를 남긴다. 사이에 재시작해도 끝난 실행은 다시
+        구동되지 않으므로 신호가 두 번 남지 않는다."""
+        self._update(run, final_result=result, next_attempt_at=None)
         if failure_stage is not None:
             self._metrics.record_failure(stage=failure_stage)
-        self._update(run, final_result=result, next_attempt_at=None)
+        if recovered:
+            self._metrics.record_recovered()
         self._log(run, "training run finished result=%s", result.value)
         return self._now()
 
