@@ -53,6 +53,7 @@ GATE_TIMEOUT = 2 * 60 * 60.0
 _ATTEMPT_PATTERN = re.compile(r"TRAIN_ATTEMPT_ID=([A-Za-z0-9_-]+)")
 _MERGED_PATTERN = re.compile(r"--(no-)?merged-to-active")
 _MOUNT_GUARD_PATTERN = re.compile(r"^/mac/mount\.sh \|\| exit (\d+); ")
+_COMPLETION_READ_PATTERN = re.compile(r"^(?:/mac/mount\.sh \|\| exit (\d+); )?cat (\S+)$")
 
 
 def _config(tmp_path: Path) -> AutomationConfig:
@@ -163,6 +164,8 @@ class _FakeMac:
     connect_ok_count: int | None = None
     events: list[tuple[str, ...]] = field(default_factory=list)
     on_train: Callable[[str], None] | None = None
+    on_completion_read: Callable[[], None] | None = None
+    """완료 기록을 (마운트된 공유에서) 읽은 직후 1회 부른다."""
 
     def connection(self) -> _FakeConnection:
         return _FakeConnection(self)
@@ -210,13 +213,20 @@ class _FakeConnection:
             if mac.attempt_probe_exit is not None:
                 return CommandResult(exit_code=mac.attempt_probe_exit)
             return CommandResult(exit_code=0 if target in mac.alive_attempts else 1)
-        if command.startswith("cat "):
-            name = Path(command.split(" ", 1)[1].strip("'")).stem
+        read = _COMPLETION_READ_PATTERN.match(command)
+        if read is not None:
+            name = Path(read.group(2).strip("'")).stem
             mac.events.append(("read_completion", name, stamp))
+            if mac.mount_lost:
+                # 공유 아래의 기록은 보이지 않는다. 마운트 확인을 앞에 두면 그 실패 코드로 끝난다.
+                return CommandResult(exit_code=int(read.group(1)) if read.group(1) else 1)
             if name not in mac.completion:
                 return CommandResult(exit_code=1)
             if on_output_line is not None:
                 on_output_line(mac.completion[name])
+            if mac.on_completion_read is not None:
+                hook, mac.on_completion_read = mac.on_completion_read, None
+                hook()
             return CommandResult(exit_code=0)
         if "test -d " in command and "analyzer.training" not in command:
             mac.events.append(("probe_staging", stamp))
@@ -636,6 +646,45 @@ class TestRecoveryOnStartup:
         assert h.outcomes("retry_scheduled") == {"promotion_gate": 1.0}
         assert h.record().final_result is FinalResult.SUCCEEDED
 
+    def test_unmounted_share_is_not_read_as_missing_completion_record(self, tmp_path: Path):
+        """REQ-ATR-004/006: 공유가 풀려 완료 기록을 읽지 못하면 "기록 없음 = 사망"이 아니라
+        확인 실패다. 재학습하지 않고 재확인하며, 공유가 돌아오면 재학습 없이 회수한다."""
+        h = _harness(tmp_path)
+        _seed(h)
+        h.mac.completion[f"{RUN_ID}-a1"] = "0"
+        h.mac.staging_present = True
+        h.mac.mount_lost = True
+
+        def _remount() -> None:
+            h.mac.mount_lost = False
+
+        h.clock.hooks.append((SUNDAY_FIRE + timedelta(hours=1), _remount))
+
+        _resume(h)
+
+        assert _remote_work(h) == ["gate"]
+        assert h.mac.count("promote") == 1
+        assert h.record().attempt_count == 1
+        assert h.record().final_result is FinalResult.SUCCEEDED
+        assert h.outcomes("retry_scheduled") == {}
+
+    def test_persistently_unmounted_share_ends_at_the_attempts_timeout(self, tmp_path: Path):
+        """마운트가 끝내 돌아오지 않으면 그 시도의 원격 타임아웃(주간 4시간)에서
+        `gave_up_timeout`으로 끝나고 `timeout` 최종 실패를 1회 남긴다(REQ-ATR-007/011)."""
+        h = _harness(tmp_path)
+        _seed(h)
+        h.mac.completion[f"{RUN_ID}-a1"] = "0"
+        h.mac.mount_lost = True
+
+        _resume(h)
+
+        assert _remote_work(h) == []
+        assert h.record().attempt_count == 1
+        assert h.record().final_result is FinalResult.GAVE_UP_TIMEOUT
+        assert h.failures() == {"timeout": 1.0}
+        assert h.outcomes("retry_scheduled") == {}
+        assert h.clock.now == SUNDAY_FIRE + timedelta(hours=4)
+
     @pytest.mark.parametrize("phase", [RunPhase.REMOTE_RUNNING, RunPhase.PROMOTING])
     def test_unmounted_share_is_a_failed_check_not_promotion_done(
         self, tmp_path: Path, phase: RunPhase
@@ -646,7 +695,14 @@ class TestRecoveryOnStartup:
         _seed(h, phase=phase)
         h.mac.completion[f"{RUN_ID}-a1"] = "0"
         h.mac.staging_present = True
-        h.mac.mount_lost = True
+        if phase is RunPhase.PROMOTING:
+            h.mac.mount_lost = True  # 완료 기록을 읽지 않고 바로 스테이징을 본다
+        else:
+            # 판정 세션에서 완료 기록을 읽은 뒤, 후처리 세션 전에 공유가 풀린다.
+            def _lose_mount() -> None:
+                h.mac.mount_lost = True
+
+            h.mac.on_completion_read = _lose_mount
 
         _resume(h)
 

@@ -21,7 +21,6 @@ design.md §2 상태 기계와 §3 판정표를 실행한다. 한 논리 실행�
 끊겼거나 재시작한 뒤 `_judge()`에서만 쓴다(spec.md §0.3).
 """
 
-import shlex
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -58,9 +57,11 @@ from analyzer.orchestration.run_record import (
 )
 from analyzer.orchestration.runner import RunOutcome, record_gate_verdicts
 from analyzer.orchestration.ssh_dispatch import (
+    REMOTE_MOUNT_CHECK_FAILED_EXIT,
     SshConnection,
     build_any_remote_job_alive_command,
     build_attempt_alive_command,
+    build_completion_record_read_command,
     build_staging_probe_command,
     completion_record_path,
     connect_with_retry,
@@ -157,12 +158,19 @@ class _RemoteSession:
         return interpret_liveness_exit_code(exit_code)
 
     def completion_exit_code(self, attempt_id: str) -> int | None:
-        """REQ-ATR-004 완료 기록. 없거나 읽을 수 없거나 형식이 다르면 `None`(기록 없음)."""
+        """REQ-ATR-004 완료 기록. 없거나 읽을 수 없거나 형식이 다르면 `None`(기록 없음).
+        SMB 마운트를 확인하지 못하면 "기록 없음"이 아니라 확인 실패다."""
         record_dir = self._config.completion_record_dir
         if record_dir is None:
             return None
         path = completion_record_path(record_dir, attempt_id)
-        exit_code, lines = self._run(f"cat {shlex.quote(str(path))}")
+        exit_code, lines = self._run(
+            build_completion_record_read_command(
+                mount_script_path=self._config.mount_script_path, record_path=path
+            )
+        )
+        if exit_code == REMOTE_MOUNT_CHECK_FAILED_EXIT:
+            raise _ProbeFailed("완료 기록을 읽기 전 마운트 확인이 실패했습니다")
         if exit_code != 0:
             return None
         return parse_completion_record("\n".join(lines))

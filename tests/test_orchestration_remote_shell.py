@@ -31,6 +31,7 @@ from analyzer.orchestration.gate_adapter import build_gate_remote_command
 from analyzer.orchestration.ssh_dispatch import (
     build_any_remote_job_alive_command,
     build_attempt_alive_command,
+    build_completion_record_read_command,
     build_remote_campaign_dispatch_command,
     build_remote_dispatch_command,
     build_staging_probe_command,
@@ -441,3 +442,33 @@ def test_staging_probe_separates_unmounted_share_from_absent_staging(
     )
 
     assert result.returncode == expected
+
+
+@pytest.mark.parametrize(
+    ("mount_exit", "recorded", "expected"),
+    [(0, True, 0), (0, False, 1), (1, True, 2), (5, False, 2)],
+    ids=["recorded", "absent", "mount_exit_1", "mount_exit_5"],
+)
+def test_completion_read_separates_unmounted_share_from_absent_record(
+    rig: _Rig, mount_exit: int, recorded: bool, expected: int
+):
+    """REQ-ATR-004: 마운트 확인이 실패하면 0·1이 아닌 값으로 끝나 "기록 없음"(`cat`의 1)과
+    구분된다. 마운트가 되어 있으면 기록 내용을 그대로 내보낸다."""
+    rig.done_dir.mkdir(parents=True)
+    path = completion_record_path(rig.done_dir, "run-x-a1")
+    if recorded:
+        path.write_text("0\n", encoding="utf-8")
+    command = build_completion_record_read_command(
+        mount_script_path=rig.mount_path, record_path=path
+    )
+
+    result = subprocess.run(
+        ["/bin/zsh", "-c", command],
+        env=_env(exit_code=0, mount_exit=mount_exit),
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == expected
+    if expected == 0:
+        assert parse_completion_record(result.stdout) == 0

@@ -432,23 +432,32 @@ def build_attempt_alive_command(attempt_id: str) -> str:
     return f"pgrep -f 'TRAIN_ATTEMPT_ID=[{attempt_id[0]}]{attempt_id[1:]} '"
 
 
-STAGING_PROBE_MOUNT_FAILED_EXIT = 2
-"""`build_staging_probe_command()`에서 마운트 확인이 실패했을 때의 종료코드. `test -d`의
-0(있음)·1(없음)과 겹치지 않게 고른다."""
+REMOTE_MOUNT_CHECK_FAILED_EXIT = 2
+"""SMB 공유 아래 경로를 보는 원격 확인에서 마운트 확인이 실패했을 때의 종료코드.
+`test -d`의 1(없음)과 `cat`의 1(파일 없음·읽기 실패)과 겹치지 않게 고른다."""
+
+
+def _after_mount_check(mount_script_path: Path, command: str) -> str:
+    """디스패치 명령과 같은 멱등 마운트 확인을 먼저 돌린다. 공유가 풀려 있으면 그 아래
+    경로가 "없음"과 같은 값을 내므로, 마운트 확인이 실패하면 마운트 스크립트의 종료값과
+    무관하게 `REMOTE_MOUNT_CHECK_FAILED_EXIT`로 끝낸다."""
+    return (
+        f"{shlex.quote(str(mount_script_path))} || exit {REMOTE_MOUNT_CHECK_FAILED_EXIT}; {command}"
+    )
 
 
 def build_staging_probe_command(*, mount_script_path: Path, staging_dir: Path) -> str:
     """design.md §3 승격 완료 판정: 스테이징 디렉터리가 남아 있는지 본다. 종료코드
-    0 = 있음, 1 = 없음, 그 밖 = 확인 실패.
+    0 = 있음, 1 = 없음, 그 밖 = 확인 실패(마운트 확인 실패는
+    `REMOTE_MOUNT_CHECK_FAILED_EXIT`) — 공유가 풀린 상태를 "승격 완료"로 오판하지 않는다."""
+    return _after_mount_check(mount_script_path, f"test -d {shlex.quote(str(staging_dir))}")
 
-    스테이징은 맥북 SMB 마운트포인트 아래에 있어, 공유가 풀려 있으면 `test -d`가
-    "없음"(1)과 같은 값을 낸다. 디스패치 명령과 같은 멱등 마운트 확인을 먼저 돌리고,
-    그것이 실패하면 마운트 스크립트의 종료값과 무관하게
-    `STAGING_PROBE_MOUNT_FAILED_EXIT`로 끝내 "승격 완료"로 오판하지 않게 한다."""
-    return (
-        f"{shlex.quote(str(mount_script_path))} || exit {STAGING_PROBE_MOUNT_FAILED_EXIT}; "
-        f"test -d {shlex.quote(str(staging_dir))}"
-    )
+
+def build_completion_record_read_command(*, mount_script_path: Path, record_path: Path) -> str:
+    """REQ-ATR-004: 완료 기록을 읽는다. 종료코드 0 = 기록 내용을 표준 출력으로 냄,
+    `REMOTE_MOUNT_CHECK_FAILED_EXIT` = 마운트 확인 실패, 그 밖 = 기록 없음·읽기 실패.
+    공유가 풀린 상태를 "기록 없음 = 사망"으로 오판해 성공한 학습을 다시 돌리지 않는다."""
+    return _after_mount_check(mount_script_path, f"cat {shlex.quote(str(record_path))}")
 
 
 def interpret_liveness_exit_code(exit_code: int) -> bool:
