@@ -1131,15 +1131,36 @@ class TestConcurrency:
         assert [e[1] for e in h.mac.events if e[0] == "train"] == [f"{RUN_ID}-a1"]
         assert h.record().final_result is FinalResult.SUCCEEDED
 
-    def test_wol_failure_during_occupancy_check_rechecks_later(self, tmp_path: Path):
+    def test_wol_failure_during_occupancy_check_counts_as_an_attempt(self, tmp_path: Path):
+        """OD-11: 동시 실행 확인의 WoL 송신 실패도 시도 1회로 세고 15분 뒤 재시도한다."""
+        h = _harness(tmp_path)
+        h.wol.failing_sends = range(1, 4)  # 첫 확인의 송신(재시도 3회)만 실패
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        record = h.record()
+        assert [e[1] for e in h.mac.events if e[0] == "train"] == [f"{RUN_ID}-a2"]
+        assert h.mac.times("train") == [SUNDAY_FIRE + RETRY_INTERVAL]
+        assert record.attempt_count == 2
+        assert record.final_result is FinalResult.SUCCEEDED
+        assert h.outcomes("retry_scheduled") == {"wol": 1.0}
+        assert h.failures() == {}
+
+    def test_persistent_wol_failure_during_occupancy_check_exhausts_attempts(self, tmp_path: Path):
+        """OD-11: 송신 실패가 계속되면 마감까지 막혀 있지 않고 4회 뒤 `wol`로 끝난다."""
         h = _harness(tmp_path, wol_fails=True)
 
         _fire_weekly(h)
+        h.run_spawned()
 
         record = h.record()
-        assert record.phase is RunPhase.BLOCKED
-        assert record.attempt_count == 0
-        assert h.failures() == {}
+        assert _remote_work(h) == []
+        assert record.attempt_count == MAX_ATTEMPTS
+        assert record.final_result is FinalResult.GAVE_UP_EXHAUSTED
+        assert h.outcomes("retry_scheduled") == {"wol": 3.0}
+        assert h.failures() == {"wol": 1.0}
+        assert h.clock.now == SUNDAY_FIRE + 3 * RETRY_INTERVAL
 
 
 class TestGatePath:
