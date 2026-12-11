@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from typing import TypedDict, Unpack
 
 import pytest
 from prometheus_client import CollectorRegistry
@@ -410,11 +411,18 @@ class TestSubagentBoundaryGuard:
         assert not (referenced & forbidden)
 
 
+class _MonthlyAttemptOverrides(TypedDict, total=False):
+    attempt_number: int
+
+
 class TestMonthlyAttemptWiring:
     """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-004/005(design.md §5, research R-8):
     월간 캠페인 명령도 시도 표식·시도별 trainer 로그·완료 기록을 남긴다."""
 
-    def _dispatch(self, config: AutomationConfig, **overrides: object) -> str:
+    def _dispatch(
+        self, config: AutomationConfig, **overrides: Unpack[_MonthlyAttemptOverrides]
+    ) -> str:
+        """`overrides`를 넘기지 않으면 `attempt_number` 기본값 경로를 그대로 탄다."""
         connection = _FakeConnection(exec_results=[CommandResult(exit_code=0)])
         execute_monthly_campaign_run(
             run_id="monthly-run-1",
@@ -425,7 +433,7 @@ class TestMonthlyAttemptWiring:
             metrics=TrainingMetrics(registry=CollectorRegistry()),
             combos=(),
             sleep_fn=lambda _s: None,
-            **overrides,  # pyright: ignore[reportArgumentType]
+            **overrides,
         )
         return connection.executed_commands[0]
 

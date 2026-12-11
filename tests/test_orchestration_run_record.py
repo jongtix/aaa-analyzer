@@ -16,6 +16,7 @@ from analyzer.orchestration import run_record as run_record_module
 from analyzer.orchestration.run_record import (
     FinalResult,
     RemoteJob,
+    RunKind,
     RunPhase,
     RunRecord,
     RunRecordStore,
@@ -26,25 +27,40 @@ from analyzer.orchestration.run_record import (
 _KST = timezone(timedelta(hours=9))
 
 
-def _make_record(**overrides: object) -> RunRecord:
-    fields: dict[str, object] = dict(
-        run_id="0f1e2d3c4b5a69788796a5b4c3d2e1f0",
-        run_kind="weekly",
-        data_as_of=date(2026, 12, 5),
-        phase=RunPhase.REMOTE_RUNNING,
-        attempt_count=2,
-        remote_job=RemoteJob(
-            kind="train",
-            attempt_number=2,
-            dispatched_at=datetime(2026, 12, 6, 1, 18, tzinfo=_KST),
-        ),
-        next_attempt_at=datetime(2026, 12, 6, 1, 36, tzinfo=_KST),
-        deadline=datetime(2026, 12, 7, 9, 0, tzinfo=_KST),
-        recorded_success_combos=frozenset({("domestic", 5, "xgboost"), ("overseas", 20, "lgbm")}),
-        final_result=None,
+_DEFAULT_REMOTE_JOB = RemoteJob(
+    kind="train",
+    attempt_number=2,
+    dispatched_at=datetime(2026, 12, 6, 1, 18, tzinfo=_KST),
+)
+
+
+def _make_record(
+    *,
+    run_id: str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    run_kind: RunKind = "weekly",
+    data_as_of: date = date(2026, 12, 5),
+    phase: RunPhase = RunPhase.REMOTE_RUNNING,
+    attempt_count: int = 2,
+    remote_job: RemoteJob | None = _DEFAULT_REMOTE_JOB,
+    next_attempt_at: datetime | None = datetime(2026, 12, 6, 1, 36, tzinfo=_KST),
+    deadline: datetime = datetime(2026, 12, 7, 9, 0, tzinfo=_KST),
+    recorded_success_combos: frozenset[tuple[str, int, str]] = frozenset(
+        {("domestic", 5, "xgboost"), ("overseas", 20, "lgbm")}
+    ),
+    final_result: FinalResult | None = None,
+) -> RunRecord:
+    return RunRecord(
+        run_id=run_id,
+        run_kind=run_kind,
+        data_as_of=data_as_of,
+        phase=phase,
+        attempt_count=attempt_count,
+        remote_job=remote_job,
+        next_attempt_at=next_attempt_at,
+        deadline=deadline,
+        recorded_success_combos=recorded_success_combos,
+        final_result=final_result,
     )
-    fields.update(overrides)
-    return RunRecord(**fields)  # pyright: ignore[reportArgumentType]
 
 
 class TestRunRecordRoundTrip:
@@ -279,11 +295,28 @@ class TestRunRecordValidation:
         with pytest.raises(ValueError):
             RemoteJob(kind="gate", attempt_number=1, dispatched_at=datetime(2026, 12, 6))
 
-    def test_rejects_unknown_run_kind_and_remote_job_kind(self):
-        with pytest.raises(ValueError):
-            _make_record(run_kind="daily")
-        with pytest.raises(ValueError):
-            RemoteJob(kind="promote", attempt_number=1, dispatched_at=datetime.now(UTC))  # pyright: ignore[reportArgumentType]
+    @pytest.mark.parametrize(
+        ("field_path", "invalid_value"),
+        [(("run_kind",), "daily"), (("remote_job", "kind"), "promote")],
+    )
+    def test_rejects_unknown_kind_values_from_stored_documents(
+        self, tmp_path: Path, field_path: tuple[str, ...], invalid_value: str
+    ):
+        """종류 값은 저장된 문서(JSON 문자열)에서 들어온다 — 타입 검사가 닿지 않는
+        그 경로에서 런타임 검사가 알 수 없는 값을 거부한다."""
+        store = RunRecordStore(tmp_path)
+        record = _make_record()
+        store.save(record)
+        path = tmp_path / f"{record.run_id}.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        target = document
+        for key in field_path[:-1]:
+            target = target[key]
+        target[field_path[-1]] = invalid_value
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+        with pytest.raises(RunRecordStoreError):
+            store.load(record.run_id)
 
     def test_rejects_negative_attempt_count(self):
         with pytest.raises(ValueError):
