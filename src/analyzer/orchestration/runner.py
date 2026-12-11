@@ -32,7 +32,7 @@ from analyzer.orchestration.failure import TrainingRunFailure, handle_training_r
 from analyzer.orchestration.log_retention import sweep_trainer_logs
 from analyzer.orchestration.metrics import TrainingMetrics
 from analyzer.orchestration.promotion_gate import PromotionVerdict
-from analyzer.orchestration.run_record import make_attempt_id
+from analyzer.orchestration.run_record import RunPhase, StageListener, make_attempt_id
 from analyzer.orchestration.ssh_dispatch import (
     SshConnection,
     build_remote_dispatch_command,
@@ -66,6 +66,47 @@ def _make_stage_marker_relay(logger: logging.Logger) -> Callable[[str], None]:
     return _relay
 
 
+def _ignore_stage(phase: RunPhase, job_kind: str | None) -> None:
+    """`stage_listener`를 받지 않은 호출(수동 실행, 기존 테스트)의 기본값."""
+
+
+def record_gate_verdicts(
+    metrics: TrainingMetrics,
+    verdicts: Mapping[tuple[str, int, str], PromotionVerdict],
+    *,
+    run_id: str,
+    time_fn: Callable[[], float],
+) -> None:
+    """REQ-ATE-064/065/066: 게이트 판정을 조합마다 성공·보류와 Rank IC로 기록한다.
+
+    정상 경로(`execute_scheduled_training_run()`)와 SPEC-ANALYZER-TRAIN-RECOVERY-001의
+    회수·게이트 재실행 경로가 같은 기록 방식을 쓰도록 한 곳에 둔다."""
+    for (v_market, v_horizon, v_algorithm), verdict in verdicts.items():
+        outcome = "success" if verdict.promoted else "held-back"
+        metrics.record_success(
+            market=v_market,
+            horizon=v_horizon,
+            algorithm=v_algorithm,
+            timestamp=time_fn(),
+            outcome=outcome,
+        )
+        metrics.record_rank_ic(
+            market=v_market,
+            horizon=v_horizon,
+            algorithm=v_algorithm,
+            rank_ic=verdict.challenger_rank_ic,
+        )
+        _logger.info(
+            "promotion gate outcome market=%s horizon=%s algorithm=%s outcome=%s run_id=%s",
+            v_market,
+            v_horizon,
+            v_algorithm,
+            outcome,
+            run_id,
+            extra={"stage_marker": True},
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class RunOutcome:
     """AC-ATA-001~006/012이 검증하는 학습 실행 오케스트레이션의 최종 결과."""
@@ -97,6 +138,7 @@ def execute_scheduled_training_run(
     | None = None,
     params_from_active_meta: Path | None = None,
     attempt_number: int = 1,
+    stage_listener: StageListener | None = None,
 ) -> RunOutcome:
     """REQ-ATA-010~062: WoL → 30초 대기(REQ-ATA-020) → SSH 연결(재시도 포함) →
     원격 디스패치(터널 수립 내장) → 완료 감지(종료코드) → 프로모션/실패처리까지
@@ -131,7 +173,12 @@ def execute_scheduled_training_run(
     `attempt_number`(SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5): 이 디스패치가
     논리 실행 `run_id`의 몇 번째 시도인지(원래 시도 = 1). 시도 식별자
     `<run_id>-a<n>`이 원격 표식·trainer 로그·완료 기록 이름에 쓰인다.
+
+    `stage_listener`(같은 SPEC REQ-ATR-001): 원격 학습 디스패치 직전, 승격 복사
+    직전, 게이트 호출 직전에 진행 단계를 알린다. 실행 기록 갱신은 호출자의 몫이며,
+    이 함수의 판정·기록 순서는 바뀌지 않는다.
     """
+    notify = stage_listener if stage_listener is not None else _ignore_stage
     attempt_id = make_attempt_id(run_id, attempt_number)
     trace_id_token = set_trace_id(run_id)
     try:
@@ -205,6 +252,7 @@ def execute_scheduled_training_run(
         )
 
         try:
+            notify(RunPhase.REMOTE_RUNNING, "train")
             result = connection.exec_command(
                 command,
                 timeout_seconds=timeout_seconds,
@@ -237,6 +285,7 @@ def execute_scheduled_training_run(
 
             # plan.md §B.5(D6): 이 지점에 도달했다는 것 자체가 SSH 종료코드 0을
             # 의미한다 — 프로모션은 오직 이 성공 경로에서만 호출된다.
+            notify(RunPhase.PROMOTING, None)
             promoted = promote_staging_to_active(
                 connection, staging_path, config.active_models_root
             )
@@ -261,31 +310,9 @@ def execute_scheduled_training_run(
             # 증가 + Rank IC 게이지, REQ-ATE-060/066)가 기존 알림 채널
             # (Prometheus → vmalert → 텔레그램, REQ-ATA-060/061)의 트리거
             # 시그널이다 — 별도 알림 함수를 새로 호출하지 않는다.
+            notify(RunPhase.GATE_RUNNING, "gate")
             verdicts = promotion_gate_fn(promoted)
-            for (v_market, v_horizon, v_algorithm), verdict in verdicts.items():
-                outcome = "success" if verdict.promoted else "held-back"
-                metrics.record_success(
-                    market=v_market,
-                    horizon=v_horizon,
-                    algorithm=v_algorithm,
-                    timestamp=time_fn(),
-                    outcome=outcome,
-                )
-                metrics.record_rank_ic(
-                    market=v_market,
-                    horizon=v_horizon,
-                    algorithm=v_algorithm,
-                    rank_ic=verdict.challenger_rank_ic,
-                )
-                _logger.info(
-                    "promotion gate outcome market=%s horizon=%s algorithm=%s outcome=%s run_id=%s",
-                    v_market,
-                    v_horizon,
-                    v_algorithm,
-                    outcome,
-                    run_id,
-                    extra={"stage_marker": True},
-                )
+            record_gate_verdicts(metrics, verdicts, run_id=run_id, time_fn=time_fn)
             return RunOutcome(success=True, promoted=promoted)
 
         finally:

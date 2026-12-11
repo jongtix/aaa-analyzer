@@ -29,13 +29,15 @@ PRESERVE 대상이다). 실패는 항상 `MonthlyCampaignRunError`로 재발생(
 import time
 from collections.abc import Callable, Sequence
 from datetime import date
+from pathlib import Path
+from typing import Literal, NoReturn
 
 from analyzer.common.logging import get_logger
 from analyzer.common.trace import reset_trace_id, set_trace_id
 from analyzer.orchestration.config import AutomationConfig
 from analyzer.orchestration.log_retention import sweep_trainer_logs
 from analyzer.orchestration.metrics import TrainingMetrics
-from analyzer.orchestration.run_record import make_attempt_id
+from analyzer.orchestration.run_record import RunPhase, StageListener, make_attempt_id
 from analyzer.orchestration.ssh_dispatch import (
     SshConnection,
     build_remote_campaign_dispatch_command,
@@ -57,6 +59,12 @@ _FAILURE_STAGE: str = "monthly_tuning"
 `orchestration/failure.py`의 `FailureStage` Literal에는 포함되지 않는다(PRESERVE)."""
 
 
+MonthlyFailureReason = Literal["wol", "ssh", "timeout", "exit"]
+"""SPEC-ANALYZER-TRAIN-RECOVERY-001: 실패 원인. 재시도 정책이 원인별로 다르다 —
+SSH 실패(REQ-ATR-010)와 타임아웃(REQ-ATR-011)은 재시도하지 않고, WoL 송신 실패
+(OD-11)와 0이 아닌 종료코드(REQ-ATR-008)는 재시도한다."""
+
+
 class MonthlyCampaignRunError(RuntimeError):
     """REQ-ATT-014: 월간 원격 캠페인 실행 실패.
 
@@ -64,8 +72,50 @@ class MonthlyCampaignRunError(RuntimeError):
     예외를 삼켜 실행을 성공으로 위장하지 않는다(shall not).
     """
 
+    def __init__(self, message: str, *, reason: MonthlyFailureReason = "exit") -> None:
+        super().__init__(message)
+        self.reason: MonthlyFailureReason = reason
 
-def _fail(metrics: TrainingMetrics, run_id: str, message: str) -> None:
+
+def record_monthly_success(
+    *,
+    metrics: TrainingMetrics,
+    active_models_root: Path,
+    combos: Sequence[tuple[str, int, str]],
+    run_id: str,
+    time_fn: Callable[[], float],
+) -> None:
+    """REQ-ATT-015/017: 성공 지표 기록 → 보존 정책. 정상 경로와
+    SPEC-ANALYZER-TRAIN-RECOVERY-001 회수 경로(REQ-ATR-006)가 같은 순서를 쓴다."""
+    # REQ-ATT-015: 전-조합 센티널 표기 — run-level 성공 기록.
+    metrics.record_success(market="all", horizon=0, algorithm="all", timestamp=time_fn())
+
+    # REQ-ATT-017: 보존 정책은 소환만 한다(PRESERVE) — 무결성 검증 실패
+    # 시 apply_retention_for_combos()가 전파하는 ValueError는 그대로
+    # 다시 전파된다(성공 기록은 이미 마쳤으므로 record_failure를
+    # 별도로 호출하지 않는다 — 캠페인 자체는 성공했다).
+    # review finding W1: 이 호출은 이전까지 무가드 상태였다 — 예외가
+    # APScheduler 내부 로거로만 흘러가 run_id 상관관계가 끊기는 것을
+    # 막기 위해 구조화 로그(run_id 포함) 기록 후 재발생시킨다.
+    try:
+        apply_retention_for_combos(active_models_root, combos)
+    except Exception:
+        _logger.error(
+            "monthly campaign retention step failed after successful run run_id=%s",
+            run_id,
+            exc_info=True,
+            extra={"stage_marker": True},
+        )
+        raise
+
+
+def _ignore_stage(phase: RunPhase, job_kind: str | None) -> None:
+    """`stage_listener`를 받지 않은 호출(기존 테스트)의 기본값."""
+
+
+def _fail(
+    metrics: TrainingMetrics, run_id: str, message: str, reason: MonthlyFailureReason
+) -> NoReturn:
     """REQ-ATT-014: 실패 로그 기록 + `metrics.record_failure()` 직접 호출 +
     `MonthlyCampaignRunError` 재발생 — `handle_training_run_failure()`를
     경유하지 않는 대체 실패 경로."""
@@ -76,7 +126,7 @@ def _fail(metrics: TrainingMetrics, run_id: str, message: str) -> None:
         extra={"stage_marker": True},
     )
     metrics.record_failure(stage=_FAILURE_STAGE)
-    raise MonthlyCampaignRunError(message)
+    raise MonthlyCampaignRunError(message, reason=reason)
 
 
 def execute_monthly_campaign_run(
@@ -96,6 +146,7 @@ def execute_monthly_campaign_run(
     sleep_fn: Callable[[float], None] = time.sleep,
     time_fn: Callable[[], float] = time.time,
     attempt_number: int = 1,
+    stage_listener: StageListener | None = None,
 ) -> None:
     """월간 원격 캠페인 CLI를 SSH로 직접 디스패치하고 종료코드로 성공/실패를
     판정한다(REQ-ATT-013/014/015).
@@ -106,7 +157,11 @@ def execute_monthly_campaign_run(
 
     `attempt_number`(SPEC-ANALYZER-TRAIN-RECOVERY-001 design.md §5): 원래 시도 = 1.
     시도 식별자 `<run_id>-a<n>`이 원격 표식·trainer 로그·완료 기록 이름에 쓰인다.
+
+    `stage_listener`(같은 SPEC REQ-ATR-001): 캠페인 디스패치 직전과 후처리(성공 지표·
+    보존 정책) 직전에 진행 단계를 알린다.
     """
+    notify = stage_listener if stage_listener is not None else _ignore_stage
     attempt_id = make_attempt_id(run_id, attempt_number)
     trace_id_token = set_trace_id(run_id)
     try:
@@ -114,7 +169,7 @@ def execute_monthly_campaign_run(
             wol_sender, config.target_mac_address, max_retries=wol_max_retries
         )
         if not wol_result.success:
-            _fail(metrics, run_id, wol_result.error or "WoL 매직패킷 송신 실패")
+            _fail(metrics, run_id, wol_result.error or "WoL 매직패킷 송신 실패", "wol")
 
         sleep_fn(wol_wait_seconds)
 
@@ -126,7 +181,7 @@ def execute_monthly_campaign_run(
             sleep_fn=sleep_fn,
         )
         if not connected:
-            _fail(metrics, run_id, f"SSH 연결 {ssh_max_retries}회 재시도 실패")
+            _fail(metrics, run_id, f"SSH 연결 {ssh_max_retries}회 재시도 실패", "ssh")
 
         try:
             command = build_remote_campaign_dispatch_command(
@@ -154,6 +209,7 @@ def execute_monthly_campaign_run(
                 completion_record_dir=config.completion_record_dir,
             )
 
+            notify(RunPhase.REMOTE_RUNNING, "campaign")
             result = connection.exec_command(
                 command, timeout_seconds=config.monthly_timeout_seconds
             )
@@ -166,31 +222,21 @@ def execute_monthly_campaign_run(
             )
 
             if result.timed_out:
-                _fail(metrics, run_id, f"{config.monthly_timeout_seconds}초 타임아웃 초과")
+                _fail(
+                    metrics, run_id, f"{config.monthly_timeout_seconds}초 타임아웃 초과", "timeout"
+                )
 
             if result.exit_code != 0:
-                _fail(metrics, run_id, f"월간 캠페인 종료코드 {result.exit_code}")
+                _fail(metrics, run_id, f"월간 캠페인 종료코드 {result.exit_code}", "exit")
 
-            # REQ-ATT-015: 전-조합 센티널 표기 — run-level 성공 기록.
-            metrics.record_success(market="all", horizon=0, algorithm="all", timestamp=time_fn())
-
-            # REQ-ATT-017: 보존 정책은 소환만 한다(PRESERVE) — 무결성 검증 실패
-            # 시 apply_retention_for_combos()가 전파하는 ValueError는 그대로
-            # 다시 전파된다(성공 기록은 이미 마쳤으므로 record_failure를
-            # 별도로 호출하지 않는다 — 캠페인 자체는 성공했다).
-            # review finding W1: 이 호출은 이전까지 무가드 상태였다 — 예외가
-            # APScheduler 내부 로거로만 흘러가 run_id 상관관계가 끊기는 것을
-            # 막기 위해 구조화 로그(run_id 포함) 기록 후 재발생시킨다.
-            try:
-                apply_retention_for_combos(config.active_models_root, combos)
-            except Exception:
-                _logger.error(
-                    "monthly campaign retention step failed after successful run run_id=%s",
-                    run_id,
-                    exc_info=True,
-                    extra={"stage_marker": True},
-                )
-                raise
+            notify(RunPhase.POST_PROCESSING, None)
+            record_monthly_success(
+                metrics=metrics,
+                active_models_root=config.active_models_root,
+                combos=combos,
+                run_id=run_id,
+                time_fn=time_fn,
+            )
         finally:
             # SPEC-OBSV-LOGS-003 REQ-002/006: 주간 학습 경로(runner.py)와
             # 동일한 단일 sweep 함수를 디스패치 완료 직후 호출한다.

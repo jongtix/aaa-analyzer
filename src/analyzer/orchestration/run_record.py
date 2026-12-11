@@ -17,7 +17,7 @@ REQ-ATR-003: 실행 기록을 읽거나 쓸 수 없으면 모든 연산이 `RunR
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
@@ -56,6 +56,12 @@ class RunPhase(StrEnum):
     POST_PROCESSING = "post_processing"
     RETRY_PENDING = "retry_pending"
     GATE_RETRY_PENDING = "gate_retry_pending"
+
+
+StageListener = Callable[[RunPhase, RemoteJobKind | None], None]
+"""원격 사슬의 진행 단계 알림. 원격 작업을 새로 시작할 때는 그 종류를 함께 넘기고
+(디스패치 시작 시각의 기준), 원격 작업이 없는 단계(승격 복사, 월간 후처리)는 `None`을
+넘긴다. `runner`·`monthly_dispatch`가 호출하고 실행 기록 갱신은 받는 쪽이 한다."""
 
 
 class FinalResult(StrEnum):
