@@ -314,10 +314,18 @@ class _Harness:
         return value or 0.0
 
     def failures(self) -> dict[str, float]:
+        return self.outcomes("failure")
+
+    def outcomes(self, outcome: str) -> dict[str, float]:
+        """`outcome` 값별 `stage` → 카운터 값. 0인 표본은 뺀다."""
         result: dict[str, float] = {}
         for metric in self.registry.collect():
             for sample in metric.samples:
-                if sample.name == TRAINING_RUN_TOTAL_NAME and sample.labels["outcome"] == "failure":
+                if (
+                    sample.name == TRAINING_RUN_TOTAL_NAME
+                    and sample.labels["outcome"] == outcome
+                    and sample.value
+                ):
                     result[sample.labels["stage"]] = sample.value
         return result
 
@@ -361,6 +369,7 @@ def _harness(
             connection_factory=mac.connection,
             timeout_seconds=GATE_TIMEOUT,
             sleep_fn=lambda _s: None,
+            emit_failure_signal=False,
         )
 
     def weekly_attempt(
@@ -382,6 +391,7 @@ def _harness(
             promotion_gate_fn=gate_fn_factory(data_as_of, make_attempt_id(run_id, attempt_number)),
             attempt_number=attempt_number,
             stage_listener=listener,
+            emit_failure_signal=False,
         )
 
     def monthly_attempt(
@@ -399,6 +409,7 @@ def _harness(
             time_fn=clock.time,
             attempt_number=attempt_number,
             stage_listener=listener,
+            emit_failure_signal=False,
         )
 
     coordinator = RecoveryCoordinator(
@@ -1132,7 +1143,7 @@ class TestLessCommonPaths:
         self._fire_monthly(h)
 
         assert h.record(MONTHLY_RUN_ID).final_result is FinalResult.GAVE_UP_SSH
-        assert h.failures() == {"monthly_tuning": 1.0}  # 기존 실패 신호만, 중복 없음
+        assert h.failures() == {"ssh": 1.0}  # design.md §12: SSH 최종 실패는 ssh 1회
 
     def test_monthly_timeout_in_session_gives_up(self, tmp_path: Path):
         h = _harness(tmp_path, start=datetime(2027, 2, 1, 6, 0, tzinfo=KST))
@@ -1251,3 +1262,183 @@ class TestStop:
 
         assert h.mac.events == []
         assert h.record().phase is RunPhase.RETRY_PENDING
+
+
+class TestFailureSignals:
+    """M5 — design.md §12: 재시도가 남은 실패는 `retry_scheduled`, 최종 실패는
+    `failure` 정확히 1회(AC-ATR-008/010/011/012, REQ-ATR-023/024)."""
+
+    def test_in_session_failure_is_intermediate(self, tmp_path: Path):
+        """AC-ATR-008 (c)."""
+        h = _harness(tmp_path)
+        h.mac.train_exit_codes = [1]
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert h.record().final_result is FinalResult.SUCCEEDED
+        assert h.outcomes("retry_scheduled") == {"training": 1.0}
+        assert h.failures() == {}
+
+    @pytest.mark.parametrize("completion", ["1", None], ids=["failed", "dead"])
+    def test_restart_failure_is_intermediate(self, tmp_path: Path, completion: str | None):
+        """AC-ATR-008 (a)(b)."""
+        h = _harness(tmp_path, start=SUNDAY_FIRE + timedelta(hours=1))
+        _seed(h)
+        if completion is not None:
+            h.mac.completion[f"{RUN_ID}-a1"] = completion
+
+        _resume(h)
+
+        assert h.outcomes("retry_scheduled") == {"training": 1.0}
+        assert h.failures() == {}
+
+    def test_weekly_exhausted_three_intermediate_one_final(self, tmp_path: Path):
+        """AC-ATR-012."""
+        h = _harness(tmp_path)
+        h.mac.train_exit_codes = [1, 1, 1, 1]
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert h.outcomes("retry_scheduled") == {"training": 3.0}
+        assert h.failures() == {"training": 1.0}
+
+    def test_gate_failures_count_and_final_stage_is_the_last_failure(self, tmp_path: Path):
+        """AC-ATR-012: 게이트만 실패한 시도를 섞어도 4회 안에 세고, 횟수 소진의 최종
+        신호는 마지막 실패 단계값이다."""
+        h = _harness(tmp_path)
+        h.mac.train_exit_codes = [1, 0]
+        h.mac.gate_results = [CommandResult(exit_code=1)] * 3
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert _remote_work(h) == ["train", "train", "gate", "gate", "gate"]
+        assert h.record().final_result is FinalResult.GAVE_UP_EXHAUSTED
+        assert h.outcomes("retry_scheduled") == {"training": 1.0, "promotion_gate": 2.0}
+        assert h.failures() == {"promotion_gate": 1.0}
+
+    def test_wol_send_failure_in_session_is_intermediate(self, tmp_path: Path):
+        """OD-11: WoL 송신 실패는 재시도 대상이다 — 중간 신호의 단계값은 `wol`."""
+        h = _harness(tmp_path)
+        h.coordinator._wol_sender = _FakeWol(h.mac)  # 점유 확인 WoL은 통과
+        attempts = {"n": 0}
+        original = h.coordinator._weekly_attempt_fn
+
+        def _wol_fails_once(
+            run_id: str, data_as_of: date, attempt_number: int, listener: StageListener
+        ) -> RunOutcome:
+            attempts["n"] += 1
+            h.wol.fails = attempts["n"] == 1
+            return original(run_id, data_as_of, attempt_number, listener)
+
+        h.coordinator._weekly_attempt_fn = _wol_fails_once
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert h.record().final_result is FinalResult.SUCCEEDED
+        assert h.outcomes("retry_scheduled") == {"wol": 1.0}
+        assert h.failures() == {}
+
+    @pytest.mark.parametrize(
+        "case", ["dispatch", "gate_in_session", "gate_rerun", "restart_check", "occupancy_check"]
+    )
+    def test_ssh_failure_is_one_ssh_final_signal(self, tmp_path: Path, case: str):
+        """AC-ATR-010: 어느 단계의 SSH 실패든 최종 신호는 `ssh` 1회뿐이다."""
+        h = _harness(tmp_path)
+        if case == "dispatch":
+            h.mac.connect_ok_count = 1
+            _fire_weekly(h)
+        elif case == "gate_in_session":
+            h.mac.connect_ok_count = 2
+            _fire_weekly(h)
+        elif case == "gate_rerun":
+            _seed(
+                h,
+                phase=RunPhase.GATE_RETRY_PENDING,
+                remote_job=RemoteJob(kind="gate", attempt_number=1, dispatched_at=SUNDAY_FIRE),
+                next_attempt_at=SUNDAY_FIRE,
+            )
+            h.mac.connect_fails = True
+            _resume(h)
+        elif case == "restart_check":
+            _seed(h)
+            h.mac.connect_fails = True
+            _resume(h)
+        else:
+            _seed(h, phase=RunPhase.BLOCKED, attempt_count=0, remote_job=None)
+            h.mac.connect_fails = True
+            _resume(h)
+        h.run_spawned()
+
+        assert h.record().final_result is FinalResult.GAVE_UP_SSH
+        assert h.failures() == {"ssh": 1.0}
+        assert h.outcomes("retry_scheduled") == {}
+
+    @pytest.mark.parametrize("job", ["train", "gate"])
+    def test_timeout_is_one_timeout_final_signal(self, tmp_path: Path, job: str):
+        """AC-ATR-011."""
+        h = _harness(tmp_path)
+        if job == "train":
+            h.mac.train_timed_out = True
+        else:
+            h.mac.gate_results = [CommandResult(exit_code=-1, timed_out=True)]
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert h.record().final_result is FinalResult.GAVE_UP_TIMEOUT
+        assert h.failures() == {"timeout": 1.0}
+        assert h.outcomes("retry_scheduled") == {}
+
+    def test_monthly_exhausted_three_intermediate_one_final(self, tmp_path: Path):
+        fire = datetime(2027, 2, 1, 6, 0, tzinfo=KST)
+        h = _harness(tmp_path, start=fire)
+        h.mac.campaign_exit_codes = [1, 1, 1, 1]
+
+        h.coordinator.fire(
+            run_kind="monthly", run_id=MONTHLY_RUN_ID, data_as_of=date(2027, 1, 31), fired_at=fire
+        )
+        h.run_spawned()
+
+        assert h.outcomes("retry_scheduled") == {"monthly_tuning": 3.0}
+        assert h.failures() == {"monthly_tuning": 1.0}
+
+    def test_monthly_timeout_is_one_timeout_final_signal(self, tmp_path: Path):
+        fire = datetime(2027, 2, 1, 6, 0, tzinfo=KST)
+        h = _harness(tmp_path, start=fire)
+        h.mac.campaign_timed_out = True
+
+        h.coordinator.fire(
+            run_kind="monthly", run_id=MONTHLY_RUN_ID, data_as_of=date(2027, 1, 31), fired_at=fire
+        )
+        h.run_spawned()
+
+        assert h.failures() == {"timeout": 1.0}
+
+    def test_deadline_after_intermediate_failure_is_the_final_signal(self, tmp_path: Path):
+        """AC-ATR-014: 중간 실패 뒤 마감을 넘기면 최종 신호는 `retry_deadline` 1회다."""
+        h = _harness(tmp_path, start=datetime(2026, 11, 30, 8, 50, tzinfo=KST))
+        _seed(h, deadline=datetime(2026, 11, 30, 9, 0, tzinfo=KST))
+        h.mac.completion[f"{RUN_ID}-a1"] = "1"
+
+        _resume(h)
+
+        assert h.outcomes("retry_scheduled") == {"training": 1.0}
+        assert h.failures() == {"retry_deadline": 1.0}
+
+    def test_store_failure_mid_run_makes_the_attempt_failure_final(self, tmp_path: Path):
+        """REQ-ATR-003: 실행 기록을 못 쓰게 된 뒤의 실패는 더 이상 재시도되지 않으므로
+        중간 신호가 아니라 최종 실패로 남는다."""
+        store = _SpyStore(tmp_path / "run-records", fail_from=3)
+        h = _harness(tmp_path, store=store)
+        h.mac.train_exit_codes = [1]
+
+        _fire_weekly(h)
+        h.run_spawned()
+
+        assert _remote_work(h) == ["train"]
+        assert h.failures() == {"run_record": 1.0, "training": 1.0}
+        assert h.outcomes("retry_scheduled") == {}

@@ -13,6 +13,9 @@ design.md §2 상태 기계와 §3 판정표를 실행한다. 한 논리 실행�
   횟수에 들어가지 않는다(REQ-ATR-012/020).
 - 실행 기록을 쓸 수 없으면 그 논리 실행에 자동 조치를 더 하지 않고
   `stage="run_record"` 실패를 남긴다(REQ-ATR-003). cron 발화의 첫 시도는 그래도 1회 돈다.
+- 실패 신호는 이 모듈만 남긴다(design.md §12, REQ-ATR-023/024). 시도 함수와 게이트
+  함수는 신호 없이 실패를 결과·예외로 돌려주고(`emit_failure_signal=False`), 여기서
+  재시도가 남았으면 `retry_scheduled`, 최종이면 `failure`를 정확히 1회 기록한다.
 
 정상 경로의 1차 판정 근거는 여전히 SSH 종료코드다. 완료 기록·생존 판별은 세션이
 끊겼거나 재시작한 뒤 `_judge()`에서만 쓴다(spec.md §0.3).
@@ -440,23 +443,22 @@ class RecoveryCoordinator:
             return self._after_gate_exception(run, exc)
         if outcome.success:
             return self._finish(run, FinalResult.SUCCEEDED)
-        stage = outcome.failure.stage if outcome.failure is not None else None
-        # 실패 신호는 runner의 handle_training_run_failure()가 이미 남겼다.
+        stage = outcome.failure.stage if outcome.failure is not None else "training"
         if stage == "ssh":
-            return self._finish(run, FinalResult.GAVE_UP_SSH)
+            return self._finish(run, FinalResult.GAVE_UP_SSH, failure_stage="ssh")
         if stage == "timeout":
-            return self._finish(run, FinalResult.GAVE_UP_TIMEOUT)
-        return self._schedule_retry(run, gate_only=False, exhausted_stage=None)
+            return self._finish(run, FinalResult.GAVE_UP_TIMEOUT, failure_stage="timeout")
+        return self._schedule_retry(run, gate_only=False, failed_stage=stage)
 
     def _after_gate_exception(self, run: _Run, exc: Exception) -> datetime:
-        """게이트 실패는 gate_adapter가 이미 기록했다. 그 밖의 예외는 원격 상태를 알 수
-        없으므로 지금 단계 그대로 원격 확인(판정표)으로 넘긴다."""
+        """게이트 예외의 종류로 신호를 정한다(REQ-ATR-010/011). 그 밖의 예외는 원격 상태를
+        알 수 없으므로 지금 단계 그대로 원격 확인(판정표)으로 넘긴다."""
         if isinstance(exc, GateSshFailure):
-            return self._finish(run, FinalResult.GAVE_UP_SSH)
+            return self._finish(run, FinalResult.GAVE_UP_SSH, failure_stage="ssh")
         if isinstance(exc, GateTimeoutFailure):
-            return self._finish(run, FinalResult.GAVE_UP_TIMEOUT)
+            return self._finish(run, FinalResult.GAVE_UP_TIMEOUT, failure_stage="timeout")
         if isinstance(exc, GatePromotionFailure):
-            return self._schedule_retry(run, gate_only=True, exhausted_stage=None)
+            return self._schedule_retry(run, gate_only=True, failed_stage="promotion_gate")
         _logger.error(
             "training run attempt raised run_id=%s phase=%s",
             run.record.run_id,
@@ -473,12 +475,11 @@ class RecoveryCoordinator:
                 record.run_id, record.data_as_of, attempt_number, self._listener(run)
             )
         except MonthlyCampaignRunError as exc:
-            # 실패 신호는 monthly_dispatch._fail()이 이미 남겼다.
             if exc.reason == "ssh":
-                return self._finish(run, FinalResult.GAVE_UP_SSH)
+                return self._finish(run, FinalResult.GAVE_UP_SSH, failure_stage="ssh")
             if exc.reason == "timeout":
-                return self._finish(run, FinalResult.GAVE_UP_TIMEOUT)
-            return self._schedule_retry(run, gate_only=False, exhausted_stage=None)
+                return self._finish(run, FinalResult.GAVE_UP_TIMEOUT, failure_stage="timeout")
+            return self._schedule_retry(run, gate_only=False, failed_stage=self._train_stage(run))
         except Exception as exc:
             if run.record.phase is RunPhase.POST_PROCESSING:
                 # 성공 지표는 남았고 보존 정책이 실패했다 — 캠페인 자체는 성공이다.
@@ -492,15 +493,15 @@ class RecoveryCoordinator:
             return self._after_gate_exception(run, exc)
         return self._finish(run, FinalResult.SUCCEEDED)
 
-    def _schedule_retry(
-        self, run: _Run, *, gate_only: bool, exhausted_stage: str | None
-    ) -> datetime:
+    def _schedule_retry(self, run: _Run, *, gate_only: bool, failed_stage: str) -> datetime:
         """REQ-ATR-008/012: 남은 횟수가 있으면 실패 확인 시각 + 15분에 예약한다.
 
-        `exhausted_stage`는 횟수 소진 시 남길 최종 실패 신호다. 세션 안에서 실패를 받은
-        경우 runner·gate_adapter·monthly_dispatch가 이미 실패를 남겼으므로 `None`이다."""
-        if run.record.attempt_count >= MAX_ATTEMPTS:
-            return self._finish(run, FinalResult.GAVE_UP_EXHAUSTED, failure_stage=exhausted_stage)
+        `failed_stage`는 이번 실패의 단계값이다(design.md §12). 재시도가 남으면
+        `retry_scheduled`, 횟수를 다 썼으면 그 단계값으로 최종 `failure`를 남긴다. 실행
+        기록을 못 쓰게 된 실행(REQ-ATR-003)은 더 시도하지 않으므로 이 실패가 최종이다."""
+        if run.record.attempt_count >= MAX_ATTEMPTS or run.unrecorded:
+            return self._finish(run, FinalResult.GAVE_UP_EXHAUSTED, failure_stage=failed_stage)
+        self._metrics.record_retry_scheduled(stage=failed_stage)
         next_attempt = self._now() + RETRY_INTERVAL
         phase = RunPhase.GATE_RETRY_PENDING if gate_only else RunPhase.RETRY_PENDING
         self._update(run, phase=phase, next_attempt_at=next_attempt)
@@ -516,9 +517,7 @@ class RecoveryCoordinator:
             return self._recover_weekly_success(run)
         job = record.remote_job
         if job is None:
-            return self._schedule_retry(
-                run, gate_only=False, exhausted_stage=self._train_stage(run)
-            )
+            return self._schedule_retry(run, gate_only=False, failed_stage=self._train_stage(run))
         attempt_id = make_attempt_id(record.run_id, job.attempt_number)
         limit = job.dispatched_at + timedelta(seconds=self._timeout_seconds(job.kind))
 
@@ -541,14 +540,14 @@ class RecoveryCoordinator:
             return self._wait_remote(run, limit)
         if job.kind == "gate":
             # REQ-ATR-009: 게이트 결과를 받지 못했다 — 게이트만 다시 실행한다.
-            return self._schedule_retry(run, gate_only=True, exhausted_stage="promotion_gate")
+            return self._schedule_retry(run, gate_only=True, failed_stage="promotion_gate")
         if exit_code == 0:
             if record.run_kind == "weekly":
                 return self._recover_weekly_success(run)
             self._update(run, phase=RunPhase.POST_PROCESSING)
             return self._monthly_post_processing(run)
         # REQ-ATR-008: 실패 완료 기록, 또는 기록도 프로세스도 없음(사망).
-        return self._schedule_retry(run, gate_only=False, exhausted_stage=self._train_stage(run))
+        return self._schedule_retry(run, gate_only=False, failed_stage=self._train_stage(run))
 
     def _wait_remote(self, run: _Run, limit: datetime) -> datetime:
         """REQ-ATR-007/011: 그 원격 작업 자신의 디스패치 시작 + 타임아웃까지 기다린다."""
@@ -580,7 +579,7 @@ class RecoveryCoordinator:
             return self._finish(run, FinalResult.GAVE_UP_SSH, failure_stage="ssh")
         except _ProbeFailed as exc:
             self._log(run, "training run promotion check failed error=%s", exc)
-            return self._schedule_retry(run, gate_only=True, exhausted_stage="promotion_gate")
+            return self._schedule_retry(run, gate_only=True, failed_stage="promotion_gate")
 
         record = run.record
         attempt_id = make_attempt_id(record.run_id, record.attempt_count)
@@ -664,9 +663,9 @@ class RecoveryCoordinator:
         """design.md §12: 횟수 소진의 최종 실패 신호는 마지막 실패 단계값이다."""
         return "training" if run.record.run_kind == "weekly" else "monthly_tuning"
 
-    # @MX:NOTE: [AUTO] 최종 결과가 정해지는 유일한 지점. M5(REQ-ATR-023/024)의 통지
-    # 신호(회수 성공 `recovered`, 중간 실패 `retry_scheduled` 재라벨)는 여기와
-    # `_schedule_retry()`에 붙인다.
+    # @MX:NOTE: [AUTO] 최종 결과가 정해지는 유일한 지점. 최종 실패 신호(`failure`)는
+    # 여기서만, 중간 실패 신호(`retry_scheduled`)는 `_schedule_retry()`에서만 남긴다
+    # (design.md §12, REQ-ATR-023/024).
     def _finish(
         self, run: _Run, result: FinalResult, *, failure_stage: str | None = None
     ) -> datetime:

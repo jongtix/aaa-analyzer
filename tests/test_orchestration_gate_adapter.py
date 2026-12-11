@@ -19,6 +19,8 @@ from analyzer.orchestration.gate_adapter import (
     GATE_TIMEOUT_ENV_VAR,
     GATE_TIMEOUT_SECONDS_DEFAULT,
     GatePromotionFailure,
+    GateSshFailure,
+    GateTimeoutFailure,
     build_gate_promotion_fn,
     build_gate_remote_command,
     compute_data_as_of,
@@ -509,3 +511,51 @@ class TestBuildGatePromotionFnFailureLogging:
 
         assert any("exited non-zero" in record.message for record in caplog.records)
         assert any("RuntimeError: boom" in record.message for record in caplog.records)
+
+
+class TestFailureSignalSuppression:
+    """SPEC-ANALYZER-TRAIN-RECOVERY-001 REQ-ATR-010/011/024: 코디네이터 경로의 게이트는
+    실패를 예외 종류로만 알리고 실패 신호는 남기지 않는다. SSH 실패·타임아웃의 최종
+    신호(`ssh`·`timeout`)와 중간 실패 신호는 코디네이터가 정한다."""
+
+    @pytest.mark.parametrize(
+        ("make_connection", "expected"),
+        [
+            (lambda: _FakeConnection(connect_should_fail=True), GateSshFailure),
+            (
+                lambda: _FakeConnection(exec_result=CommandResult(exit_code=-1, timed_out=True)),
+                GateTimeoutFailure,
+            ),
+            (lambda: _FakeConnection(exec_result=CommandResult(exit_code=1)), GatePromotionFailure),
+            (lambda: _FakeConnection(output_lines=["not json"]), GatePromotionFailure),
+            (
+                lambda: _FakeConnection(output_lines=['[{"market": "domestic"}]']),
+                GatePromotionFailure,
+            ),
+        ],
+        ids=["ssh", "timeout", "exit", "parse", "deserialize"],
+    )
+    def test_failure_raises_without_signal(
+        self,
+        tmp_path: Path,
+        make_connection: Callable[[], _FakeConnection],
+        expected: type[GatePromotionFailure],
+    ):
+        metrics = MagicMock()
+        connection = make_connection()
+        promotion_gate_fn = build_gate_promotion_fn(
+            config=_make_config(tmp_path),
+            metrics=metrics,
+            data_as_of=date(2026, 8, 22),
+            attempt_id="gate-run-a1",
+            connection_factory=lambda: connection,
+            ssh_max_retries=1,
+            ssh_retry_interval_seconds=0.0,
+            sleep_fn=lambda _seconds: None,
+            emit_failure_signal=False,
+        )
+
+        with pytest.raises(expected):
+            promotion_gate_fn(True)
+
+        metrics.record_failure.assert_not_called()

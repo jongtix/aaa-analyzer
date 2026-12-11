@@ -126,8 +126,11 @@ def build_recovery_coordinator(
 
     주간 시도는 cron 첫 시도와 같은 `run_training()` → 게이트 경로를 쓰고(REQ-ATR-018,
     `manual_run.main()`은 쓰지 않는다), 월간 시도는 `execute_monthly_campaign_run()`을
-    쓴다. 실행 기록 디렉터리가 설정되지 않았으면 저장소가 모든 연산을 실패로 알리고,
-    코디네이터는 REQ-ATR-003 경로(자동 조치 없음 + 통지)로 동작한다."""
+    쓴다. 세 함수 모두 실패 신호를 남기지 않고(`emit_failure_signal=False`) 실패를
+    결과·예외로만 돌려준다 — 중간 실패(`retry_scheduled`)와 최종 실패(`failure`)는
+    코디네이터가 정해 1회 기록한다(design.md §12). 실행 기록 디렉터리가 설정되지
+    않았으면 저장소가 모든 연산을 실패로 알리고, 코디네이터는 REQ-ATR-003 경로(자동
+    조치 없음 + 통지)로 동작한다."""
     connection_factory = _paramiko_connection_factory(config)
 
     def gate_fn_factory(data_as_of: date, attempt_id: str) -> PromotionGateFn:
@@ -137,6 +140,7 @@ def build_recovery_coordinator(
             data_as_of=data_as_of,
             attempt_id=attempt_id,
             connection_factory=connection_factory,
+            emit_failure_signal=False,
         )
 
     def weekly_attempt(
@@ -155,6 +159,7 @@ def build_recovery_coordinator(
             params_from_active_meta=config.active_models_root,
             attempt_number=attempt_number,
             stage_listener=listener,
+            emit_failure_signal=False,
         )
 
     def monthly_attempt(
@@ -169,6 +174,7 @@ def build_recovery_coordinator(
             metrics=metrics,
             attempt_number=attempt_number,
             stage_listener=listener,
+            emit_failure_signal=False,
         )
 
     return RecoveryCoordinator(
