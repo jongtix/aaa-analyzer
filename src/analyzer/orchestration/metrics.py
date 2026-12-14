@@ -16,6 +16,9 @@ acceptance.md §D):
 - ``aaa_analyzer_training_run_last_success_timestamp_seconds{market, horizon,
   algorithm}`` (Gauge) — 마지막 성공 학습 실행의 Unix epoch 초. 정체
   (staleness) 감지의 입력.
+- ``aaa_analyzer_training_run_last_completed_timestamp_seconds{market}`` (Gauge) —
+  학습이 verdict까지 도달한(success·held-back) 마지막 시각의 Unix epoch 초. 주간
+  무음 실패 감지의 입력(aaa-infra#229). 월간 실행은 ``market="all"``로 남는다.
 - ``aaa_analyzer_model_stale{market, horizon, algorithm}`` (Gauge, 0/1) —
   모델 정체 여부.
 """
@@ -26,6 +29,7 @@ from analyzer.orchestration.staleness import ModelStalenessInfo
 
 TRAINING_RUN_TOTAL_NAME = "aaa_analyzer_training_run_total"
 LAST_SUCCESS_TIMESTAMP_NAME = "aaa_analyzer_training_run_last_success_timestamp_seconds"
+LAST_COMPLETED_TIMESTAMP_NAME = "aaa_analyzer_training_run_last_completed_timestamp_seconds"
 MODEL_STALE_NAME = "aaa_analyzer_model_stale"
 RANK_IC_NAME = "aaa_analyzer_training_rank_ic"
 """REQ-ATE-066(M6): (시장,horizon,algorithm) 조합별 Rank IC(§2.8/§2.10 1차
@@ -58,6 +62,14 @@ class TrainingMetrics:
             registry=target_registry,
             multiprocess_mode="max",
         )
+        # 레이블이 있어야 재시작 직후 0이 노출되지 않고, 알람이 월간(all)을 제외할 수 있다.
+        self.last_completed_timestamp = Gauge(
+            LAST_COMPLETED_TIMESTAMP_NAME,
+            "학습이 verdict까지 도달한(success·held-back) 마지막 Unix epoch 초",
+            ["market"],
+            registry=target_registry,
+            multiprocess_mode="max",
+        )
         self.model_stale = Gauge(
             MODEL_STALE_NAME,
             "모델 정체(staleness) 여부 (0=정상, 1=정체)",
@@ -84,11 +96,13 @@ class TrainingMetrics:
         """AC-ATA-001 + REQ-ATE-064/065(M6): 성공 경로 카운터를 `outcome`
         레이블로 구분해 증가시킨다 — `outcome="success"`(승격)일 때만 마지막
         성공 시각 게이지를 갱신한다. `outcome="held-back"`(보류)은 카운터만
-        증가시키고 게이지는 갱신하지 않는다(보류된 조합은 기존 챔피언이
-        계속 서빙 중이므로 "마지막 성공"을 갱신할 근거가 없다). 기존
+        증가시키고 마지막 성공 게이지는 갱신하지 않는다(보류된 조합은 기존 챔피언이
+        계속 서빙 중이므로 "마지막 성공"을 갱신할 근거가 없다). 마지막 완료 시각
+        게이지는 두 `outcome` 모두에서 갱신한다. 기존
         호출자(1차 배포 이전, `outcome` 미지정)는 `outcome="success"` 기본값으로
         하위 호환된다."""
         self.training_run_total.labels(stage="success", outcome=outcome).inc()
+        self.last_completed_timestamp.labels(market=market).set(timestamp)
         if outcome == "success":
             self.last_success_timestamp.labels(
                 market=market, horizon=str(horizon), algorithm=algorithm

@@ -8,9 +8,11 @@
 
 from datetime import date
 
+import pytest
 from prometheus_client import CollectorRegistry, generate_latest
 
 from analyzer.orchestration.metrics import (
+    LAST_COMPLETED_TIMESTAMP_NAME,
     LAST_SUCCESS_TIMESTAMP_NAME,
     MODEL_STALE_NAME,
     RANK_IC_NAME,
@@ -161,6 +163,53 @@ class TestTrainingMetricsOutcomeAwareRecordSuccess:
             TRAINING_RUN_TOTAL_NAME, {"stage": "success", "outcome": "success"}
         )
         assert counter_value == 1.0
+
+
+class TestTrainingMetricsLastCompletedGauge:
+    """aaa-infra#229: 시장별 "학습이 verdict까지 도달한 마지막 시각" 게이지. 카운터
+    증가량과 달리 analyzer 재시작으로 값이 초기화돼도 무음 실패 판정이 틀어지지 않는다."""
+
+    @pytest.mark.parametrize("outcome", ["success", "held-back"])
+    def test_record_success_sets_completed_timestamp_for_both_outcomes(self, outcome):
+        registry = CollectorRegistry()
+        metrics = TrainingMetrics(registry=registry)
+
+        metrics.record_success(
+            market="domestic",
+            horizon=20,
+            algorithm="xgboost",
+            timestamp=3000.0,
+            outcome=outcome,
+        )
+
+        value = registry.get_sample_value(LAST_COMPLETED_TIMESTAMP_NAME, {"market": "domestic"})
+        assert value == 3000.0
+
+    def test_no_sample_is_exported_before_any_completion(self):
+        """재시작 직후 0이 노출되면 "56년 전 완료"로 읽혀 즉시 오발화한다."""
+        registry = CollectorRegistry()
+        TrainingMetrics(registry=registry)
+
+        output = generate_latest(registry).decode("utf-8")
+
+        assert f"{LAST_COMPLETED_TIMESTAMP_NAME}{{" not in output
+        assert f"\n{LAST_COMPLETED_TIMESTAMP_NAME} " not in output
+
+    def test_failure_retry_and_recovery_signals_do_not_set_completed_timestamp(self):
+        registry = CollectorRegistry()
+        metrics = TrainingMetrics(registry=registry)
+
+        metrics.record_failure(stage="training")
+        metrics.record_retry_scheduled(stage="ssh")
+        metrics.record_recovered()
+
+        output = generate_latest(registry).decode("utf-8")
+        assert f"{LAST_COMPLETED_TIMESTAMP_NAME}{{" not in output
+
+    def test_completed_timestamp_gauge_uses_max_multiprocess_mode(self):
+        metrics = TrainingMetrics(registry=CollectorRegistry())
+
+        assert metrics.last_completed_timestamp._multiprocess_mode == "max"
 
 
 class TestTrainingMetricsRankIcGauge:
