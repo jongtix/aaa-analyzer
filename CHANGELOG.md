@@ -30,6 +30,16 @@
 
 ### ✨
 
+- 학습 실행 결과 회수 및 실패 재시도 (SPEC-ANALYZER-TRAIN-RECOVERY-001, REQ-ATR-001~024, AC-ATR-001~024, v0.27.0)
+  - **배경**: analyzer가 재시작되거나 SSH가 끊기면 원격 학습 결과를 알 방법이 없었고, 일시 실패도 다시 시도하지 않았다
+  - **실행 기록·완료 기록**: 논리 실행(cron 1회 발화)마다 실행 기록을 NAS 쓰기 볼륨에 남기고(`TRAIN_AUTOMATION_RUN_RECORD_DIR`), 맥북은 시도별 종료코드를 완료 기록으로 남긴다(`TRAIN_AUTOMATION_COMPLETION_RECORD_DIR`, 비워 두면 경고 없이 회수하지 못한다). 원격 셸은 bash로 고정했고, SSH 채널이 사라져도 학습 종료코드가 바뀌지 않는다
+  - **회수**: 재시작 뒤 원격이 이미 성공했으면 재학습 없이 남은 후처리(승격 복사 → 게이트 → 지표)만 수행하고, 아직 실행 중이면 기다린다. 완료 기록을 읽기 전에 SMB 마운트를 확인하며, 마운트 스크립트 출력은 버려 기록과 섞이지 않게 한다
+  - **재시도**: 원래 시도 뒤 최대 3회, 직전 실패를 확인한 시각부터 15분 간격. 주간은 발화 다음 날(월요일) 09:00 KST부터 새 조치를 시작하지 않고, 월간은 매월 2일 00:00 KST부터 새 재시도를 시작하지 않는다. WoL을 보낸 뒤에도 SSH 연결이 실패했거나 타임아웃된 실행은 재시도하지 않는다
+  - **재실행 안전성**: 이미 승격된 조합은 다시 판정하지 않고, 월간 Optuna는 남은 trial만 실행하며, 학습 데이터 캐시는 다 쓴 뒤 원자적으로 교체한다. 맥북의 다른 원격 작업이 돌고 있으면 새 작업을 시작하지 않고 기다린다
+  - **통지**: 중간 시도 실패는 `retry_scheduled`로만 기록하고, 최종 실패(`failure`)와 회수·재시도를 거친 성공(`recovered`)만 알림 대상이다
+  - **검증 범위**: 자동 테스트와 로컬 실셸 기준이다. NAS 권한·컨테이너 재생성 뒤 기록 읽기(AC-ATR-001 라이브 절)와 원격 학습 중 재시작 후 회수(AC-ATR-004 라이브 절)는 확인하지 않았고, 운영에서 회수 경로가 실행된 적도 없다
+  - **알려진 한계**: 학습 도중 SSH 채널만 끊기면(종료코드 -1) 완료 기록을 보지 않고 학습 실패로 보고 다시 학습할 수 있다(코드 추론, 미실측)
+
 - 추론 사이클 완료 시각 게이지 신설 + Redis 영속화 warm-start 배선 — 데드맨 알림 오탐 재설계의 관측 기반 (SPEC-OBSV-ANALYZER-DEADMAN-001 M1/M2, REQ-DMR-001~005)
   - `aaa_analyzer_inference_last_cycle_seconds{market}` Gauge 신규(`inference/metrics.py`) — 시장별 마지막 추론 사이클 완료 시각(UTC epoch 초) 기록. `multiprocess_mode="max"` 채택(기존 `TrainingMetrics.last_success_timestamp`/`model_stale` 관례 계승)
   - `inference/last_cycle.py` 신규 — `AnalyzerLastCycleRepository`(Redis 키 `observability:analyzer:last-cycle:{market}`, TTL 없음) + `record_cycle_completion()`(write, 자식 프로세스)/`warm_start_last_cycle()`(read, 부모 기동 시). aaa-collector `BatchLastLoadRepository`/`BatchMetricsWarmStarter` 패턴(SPEC-COLLECTOR-WARMSTART-REDIS-001) 계승

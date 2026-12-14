@@ -24,7 +24,11 @@ AAA(Algorithmic Alpha Advisor) Phase 2 ML 분석 서비스. 시장 데이터 기
 > 완성 순수 모듈) + SPEC-ANALYZER-PIPELINE-001(그 9개 모듈을 실제 종단간 흐름으로 조립하는
 > `inference/pipeline.py` 오케스트레이션 계층 신설 — `python -m analyzer.inference --market
 > <market>`가 실제로 추론을 수행하며, 자식 프로세스 종료 후에도 메트릭이 부모의 `/metrics`에서
-> 관측되도록 Prometheus 공식 멀티프로세스 모드를 도입) 범위로 한정된다.
+> 관측되도록 Prometheus 공식 멀티프로세스 모드를 도입) + SPEC-ANALYZER-TRAIN-RECOVERY-001(학습 실행
+> 기록과 원격 완료 기록으로, analyzer 재시작 뒤 이미 끝난 결과를 재학습 없이 회수하고 실패한 실행은
+> 15분 간격으로 최대 3회 재시도한다. 주간은 월요일 09:00 KST, 월간은 2일 00:00 KST부터 새 재시도를
+> 시작하지 않으며, WoL 뒤에도 SSH 연결이 실패했거나 타임아웃된 실행은 재시도하지 않는다. v0.27.0,
+> 운영에서 회수 경로는 아직 검증 전) 범위로 한정된다.
 
 ## Stack
 
