@@ -14,6 +14,11 @@ REQ-AD-010/011/012에 대응.
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+DOMESTIC_CALENDAR_CODES: frozenset[str] = frozenset({"KRX"})
+"""analyzer가 국내(KRX)로 판별하는 캘린더 코드의 단일 정의
+(SPEC-ANALYZER-SPLITFIX-001 REQ-ASF-011). SPLIT·DIVIDEND 조정 핸들러가 함께
+참조한다. 운영 출처의 기본값은 `tests/test_data_split_calendar_guard.py`가 검사한다."""
+
 
 @dataclass(frozen=True, slots=True)
 class DailyOhlcvRow:

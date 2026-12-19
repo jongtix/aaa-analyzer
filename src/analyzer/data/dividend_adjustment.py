@@ -35,12 +35,11 @@ import pandas as pd
 from analyzer.common.logging import get_logger
 from analyzer.data.adjustment import register_handler
 from analyzer.data.dividend import derive_ex_date
-from analyzer.data.models import TradingCalendar
+from analyzer.data.models import DOMESTIC_CALENDAR_CODES, TradingCalendar
 
 logger = get_logger(__name__)
 
 _PRICE_COLUMN_SUFFIX = "_price"
-_KRX_CALENDAR_CODES = frozenset({"KRX"})
 _SKIP_LOG_BATCH_SIZE = 25
 """SPEC-ANALYZER-TRAIN-OBSV-001 REQ-ATO-017: 배당 스킵 경고는 건별 개별
 로그 대신 25건마다 1회 집계 로그로 남긴다 — 사용자가 확정한 값이므로
@@ -60,12 +59,12 @@ def _log_skip_batches(category: str, identifiers: list[object]) -> None:
 
 def _settlement_market(calendar_code: str) -> str:
     """`calendar_code`를 `get_settlement_days`가 받는 시장 키(KRX/US)로 사상한다."""
-    return "KRX" if calendar_code in _KRX_CALENDAR_CODES else "US"
+    return "KRX" if calendar_code in DOMESTIC_CALENDAR_CODES else "US"
 
 
 def _expected_currency(calendar_code: str) -> str:
     """`calendar_code`에 대해 REQ-AD-035가 가정하는 기대 통화(KRW/USD)를 반환한다."""
-    return "KRW" if calendar_code in _KRX_CALENDAR_CODES else "USD"
+    return "KRW" if calendar_code in DOMESTIC_CALENDAR_CODES else "USD"
 
 
 def _is_unknown_subtype(subtype: object) -> bool:
