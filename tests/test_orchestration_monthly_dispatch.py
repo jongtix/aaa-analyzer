@@ -183,6 +183,7 @@ class TestExecuteMonthlyCampaignRunSuccess:
             connection_factory=lambda: connection,
             metrics=metrics,
             combos=(combo,),
+            sleep_fn=lambda _seconds: None,
         )
 
         remaining = list(model_dir(config.active_models_root, *combo).glob("*.txt"))
