@@ -68,7 +68,7 @@ class TestGetAutomationConfig:
             container_models_root=Path("/mnt/container-models"),
             cache_dir=Path("/cache"),
             calendar_code="KRX",
-            feature_code_version="v1",
+            feature_code_version="v2",
             mount_script_path=Path("/Users/mac/aaa/scripts/mount-nas-hdd1.sh"),
             python_executable_path=Path("/Users/mac/aaa/aaa-analyzer/.venv/bin/python"),
             mysql_database="aaa",
@@ -167,12 +167,12 @@ class TestGetAutomationConfig:
     ):
         _set_required_env(monkeypatch)
         monkeypatch.setenv("TRAIN_AUTOMATION_CALENDAR_CODE", "NASDAQ")
-        monkeypatch.setenv("TRAIN_AUTOMATION_FEATURE_CODE_VERSION", "v2")
+        monkeypatch.setenv("TRAIN_AUTOMATION_FEATURE_CODE_VERSION", "v3")
 
         config = get_automation_config()
 
         assert config.calendar_code == "NASDAQ"
-        assert config.feature_code_version == "v2"
+        assert config.feature_code_version == "v3"
 
     def test_mount_script_path_reads_configured_value(self, monkeypatch: pytest.MonkeyPatch):
         """SPEC-ANALYZER-TRAIN-AUTOMATION-001: ssh_key_path/known_hosts_path와

@@ -30,7 +30,13 @@ graceful-stop 상수 CAMPAIGN_TIMEOUT_HOURS=12.0(campaign.py:85) + SSH 세션
 기존 프로덕션 소비자가 0건이므로 하위호환 이슈가 없다."""
 _DEFAULT_STALENESS_THRESHOLD_DAYS = 28
 _DEFAULT_CALENDAR_CODE = "KRX"
-_DEFAULT_FEATURE_CODE_VERSION = "v1"
+_DEFAULT_FEATURE_CODE_VERSION = "v2"
+"""피처 캐시 키(`features_{시장}_{data_as_of}_{버전}.parquet`)의 기본 버전. v1→v2
+(SPEC-ANALYZER-SPLITFIX-001 OD-6): 국내 SPLIT 조정 로직이 바뀌었는데 캐시 키에는
+조정 로직 버전이 없어, 같은 `data_as_of` 재실행이 수정 전 조정으로 만든 v1 캐시를
+조용히 재사용했다. 조정·피처 로직이 다시 바뀌면 이 값을 올려야 한다(수동 상수 —
+자동 반영은 별도 후속 과제). 환경변수 `TRAIN_AUTOMATION_FEATURE_CODE_VERSION`이 설정돼
+있으면 그 값이 우선하므로 학습 호스트 설정도 함께 확인해야 한다."""
 
 _REQUIRED_ENV_VARS = (
     "TRAIN_AUTOMATION_TARGET_MAC",
