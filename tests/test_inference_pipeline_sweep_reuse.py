@@ -1,5 +1,5 @@
-"""완료된 스윕 건너뛰기 테스트
-(SPEC-ANALYZER-INFER-003 M2, AC-AIV-011~015).
+"""완료된 스윕 건너뛰기와 점 신호·격자 중앙 등급 비교 테스트
+(SPEC-ANALYZER-INFER-003 M2, AC-AIV-011~016).
 
 파이프라인·스윕·저장 SQL은 실제 코드를 그대로 실행하고, 시세 조회와 모델 예측만
 대역으로 바꾼다. 저장소는 SQLite 파일이다 — `engine.dispose()` 뒤에도 남아 있어 같은
@@ -234,7 +234,11 @@ def _cycle_summary(caplog: pytest.LogCaptureFixture) -> dict[str, int]:
     """사이클 종료 로그가 정확히 한 줄인지 확인하고 집계 숫자를 읽는다."""
     lines = [r.getMessage() for r in caplog.records if "추론 사이클 종료" in r.getMessage()]
     assert len(lines) == 1, lines
-    return {key: int(value) for key, value in re.findall(r"(sweep_\w+)=(\d+)", lines[0])}
+    return {key: int(value) for key, value in re.findall(r"(sweep_\w+|grade_\w+)=(\d+)", lines[0])}
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
 
 
 _TABLES = ("trading_signals", "signal_price_bands", "signal_price_curves")
@@ -356,6 +360,7 @@ class TestCycleLog:
         assert _cycle_summary(caplog) == {
             "sweep_performed": 3,
             "sweep_skipped_complete": 1,
+            "grade_mismatch": 0,
         }
 
     def test_failed_completion_lookup_fails_only_that_stock(
@@ -384,3 +389,105 @@ class TestCycleLog:
         )
         assert _cycle_summary(caplog)["sweep_performed"] == 1
         assert _cycle_summary(caplog)["sweep_skipped_complete"] == 0
+
+
+class TestPointSignalMatchesGridCenter:
+    def test_mismatch_warns_once_and_does_not_block_storage(
+        self, cycle: _Cycle, caplog: pytest.LogCaptureFixture
+    ):
+        """AC-AIV-016: 여러 경계 세트에서 갈려도 종목·horizon당 WARN은 한 번이다."""
+        cycle.horizons = (20,)
+        cycle.stocks = ["DIFF", "SAME"]
+        cycle.point_scores = {"DIFF": 0.01}
+
+        with caplog.at_level(logging.INFO):
+            outcome = cycle.run()
+
+        (warning,) = _warnings(caplog)
+        for expected in ("stock=DIFF", "horizon=20", "0.01", "0.08", "HOLD", "BUY"):
+            assert expected in warning
+        assert "BASE" in warning and "DEMOTE" in warning and "PROMOTE" not in warning
+        assert _cycle_summary(caplog)["grade_mismatch"] == 1
+        assert len(cycle.rows("signal_price_curves")) == 2
+        with cycle.engine.connect() as conn:
+            sets = conn.execute(
+                text("SELECT DISTINCT stock_id, boundary_set FROM signal_price_bands")
+            ).all()
+        assert len(sets) == 4
+        assert resolve_exit_code(outcome) == 0
+        # D60은 서빙 대상이 없어 원래 스킵되는 조합이다. 등급 불일치로 늘어난 스킵은 없다.
+        assert [c.kwargs["reason"] for c in cycle.metrics.record_skip.call_args_list] == [
+            SkipReason.NO_MANIFEST
+        ]
+
+    @pytest.mark.parametrize(
+        ("center", "point", "boundary_set"),
+        [(0.08, 0.07, "BASE"), (0.08, 0.09, "PROMOTE"), (0.07, 0.06, "DEMOTE")],
+    )
+    def test_single_boundary_set_mismatch_warns(
+        self,
+        cycle: _Cycle,
+        caplog: pytest.LogCaptureFixture,
+        center: float,
+        point: float,
+        boundary_set: str,
+    ):
+        """AC-AIV-016: 경계 세트 하나에서만 갈려도 WARN이 남는다."""
+        cycle.horizons = (20,)
+        cycle.score_curve = _curve_through(center)
+        cycle.point_scores = {"AAA": point}
+
+        with caplog.at_level(logging.INFO):
+            cycle.run()
+
+        (warning,) = _warnings(caplog)
+        assert re.findall("BASE|PROMOTE|DEMOTE", warning) == [boundary_set]
+        assert _cycle_summary(caplog)["grade_mismatch"] == 1
+
+    def test_comparison_uses_grades_before_band_merge(
+        self, cycle: _Cycle, caplog: pytest.LogCaptureFixture
+    ):
+        """REQ-AIV-013: 중앙 한 점만 BUY인 곡선은 병합 뒤 HOLD 밴드에 흡수되지만, 병합 전
+        등급은 점 신호와 같으므로 불일치가 아니다."""
+        cycle.horizons = (20,)
+        cycle.score_curve = lambda roc: np.where(np.abs(roc) < 1e-9, 0.15, 0.0)
+        cycle.point_scores = {"AAA": 0.15}
+
+        with caplog.at_level(logging.INFO):
+            cycle.run()
+
+        with cycle.engine.connect() as conn:
+            merged = conn.execute(text("SELECT DISTINCT signal_class FROM signal_price_bands"))
+            assert merged.scalars().all() == ["HOLD"]
+        assert _warnings(caplog) == []
+        assert _cycle_summary(caplog)["grade_mismatch"] == 0
+
+    def test_mismatch_is_reported_even_when_result_is_discarded(
+        self, cycle: _Cycle, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        """REQ-AIV-013: 비교 조건은 "격자를 평가했을 때"다. 학습 잡 레이스로 결과를
+        버리는 스윕도 비교 결과는 남긴다."""
+        cycle.horizons = (20,)
+        cycle.point_scores = {"AAA": 0.01}
+        monkeypatch.setattr(sweep_module, "detect_manifest_race", lambda *_a: True)
+
+        with caplog.at_level(logging.INFO):
+            cycle.run()
+
+        assert len(_warnings(caplog)) == 1
+        assert _cycle_summary(caplog)["grade_mismatch"] == 1
+        assert cycle.rows("signal_price_bands") == []
+
+    def test_skipped_sweep_is_not_compared(self, cycle: _Cycle, caplog: pytest.LogCaptureFixture):
+        """plan.md PD-5: 건너뛴 스윕은 격자 점수가 없으므로 비교하지 않는다."""
+        cycle.horizons = (20,)
+        cycle.run()
+        cycle.point_scores = {"AAA": 0.01}
+
+        with caplog.at_level(logging.INFO):
+            caplog.clear()
+            cycle.run()
+
+        cycle.prepare.assert_not_called()
+        assert _warnings(caplog) == []
+        assert _cycle_summary(caplog)["grade_mismatch"] == 0

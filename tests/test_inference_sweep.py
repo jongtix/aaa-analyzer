@@ -56,6 +56,7 @@ from analyzer.inference.sweep import (
     OVERSEAS_GRID_RANGE_PCT,
     PriceBand,
     SweepContext,
+    SweepCycleStats,
     assemble_sweep_feature_matrix,
     build_price_grid,
     merge_adjacent_bands,
@@ -436,6 +437,8 @@ class TestSweepAndWritePriceBands:
                 horizon=20,
                 trade_date=as_of_date,
                 model_version="domestic_20_xgboost_2026-08-19",
+                point_score=0.0,
+                stats=SweepCycleStats(),
             )
 
         assert result is SkipReason.MANIFEST_RACE
@@ -489,6 +492,8 @@ class TestSweepAndWritePriceBands:
                 horizon=20,
                 trade_date=as_of_date,
                 model_version="domestic_20_xgboost_2026-08-19",
+                point_score=0.0,
+                stats=SweepCycleStats(),
             )
 
         assert result == {"PROMOTE": "inserted", "DEMOTE": "inserted"}
@@ -557,6 +562,8 @@ class TestSweepAndWritePriceBands:
                 horizon=20,
                 trade_date=as_of_date,
                 model_version="domestic_20_xgboost_2026-08-19",
+                point_score=0.0,
+                stats=SweepCycleStats(),
             )
 
         assert result == {"PROMOTE": "inserted", "DEMOTE": "inserted"}
@@ -622,6 +629,8 @@ class TestSweepAndWritePriceBands:
                 horizon=20,
                 trade_date=as_of_date,
                 model_version="domestic_20_xgboost_2026-08-19",
+                point_score=0.0,
+                stats=SweepCycleStats(),
             )
 
         assert result == {"PROMOTE": "inserted", "DEMOTE": "inserted"}
@@ -709,6 +718,8 @@ class TestSweepAndWritePriceBands:
                 horizon=60,
                 trade_date=dates[-1],
                 model_version="domestic_60_xgboost_2026-08-19",
+                point_score=0.0,
+                stats=SweepCycleStats(),
             )
         return result, mock_insert, grid
 
@@ -774,6 +785,8 @@ class TestSweepAndWritePriceBands:
                 horizon=20,
                 trade_date=as_of_date,
                 model_version="domestic_20_xgboost_2026-08-19",
+                point_score=0.0,
+                stats=SweepCycleStats(),
             )
 
         assert result is SkipReason.FEATURE_INSUFFICIENT
@@ -1349,6 +1362,8 @@ def _sweep_harness(
             horizon=20,
             trade_date=dates[-1],
             model_version="test",
+            point_score=0.0,
+            stats=SweepCycleStats(),
         )
 
     with (

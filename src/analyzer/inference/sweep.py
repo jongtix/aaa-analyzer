@@ -495,6 +495,57 @@ def _union_feature_columns(serving_plan: ServingPlan) -> list[str]:
     return columns
 
 
+@dataclass(slots=True)
+class SweepCycleStats:
+    """추론 사이클 1회의 스윕 집계 — 사이클 종료 로그의 값이다
+    (SPEC-ANALYZER-INFER-003 REQ-AIV-012/013)."""
+
+    performed: int = 0
+    """시작한 스윕 수 — 데이터 부족으로 스킵되거나 오류로 끝나도 센다."""
+    skipped_complete: int = 0
+    """결과가 모두 저장돼 있어 시작하지 않은 스윕 수."""
+    grade_mismatches: int = 0
+    """점 신호와 격자 중앙의 등급이 다른 (종목, horizon) 수."""
+
+
+# @MX:NOTE: [AUTO] 점 신호는 전체 이력 계산을, 스윕은 마지막 창 계산을 쓴다. 두 경로의 등급이
+# 같다는 보장이 구조에 없어 실행할 때마다 비교한다. 병합된 밴드는 1% 미만 조각이 흡수돼
+# 원래도 점 신호와 다를 수 있으므로 병합 전 등급을 쓴다.
+# @MX:SPEC: SPEC-ANALYZER-INFER-003 REQ-AIV-013
+def _warn_on_grade_mismatch(
+    *,
+    boundaries_artifact: GradeBoundariesArtifact,
+    stock_code: str,
+    market: str,
+    horizon: int,
+    point_score: float,
+    center_score: float,
+) -> bool:
+    """점 신호와 격자 중앙(전일 종가)의 등급을 BASE·PROMOTE·DEMOTE 경계에서 각각 비교하고,
+    하나라도 다르면 WARN 한 줄을 남기고 `True`를 반환한다."""
+    differing: list[str] = []
+    for boundary_set in BoundarySet:
+        point_grade, center_grade = classify_grades(
+            [point_score, center_score],
+            boundaries_artifact.boundaries_for(market, horizon, boundary_set),
+        )
+        if point_grade != center_grade:
+            differing.append(f"{boundary_set.value}:{point_grade}/{center_grade}")
+    if not differing:
+        return False
+    logger.warning(
+        "점 신호와 격자 중앙의 등급이 다르다 stock=%s market=%s horizon=%d "
+        "point_score=%r center_score=%r grades(point/center)=%s",
+        stock_code,
+        market,
+        horizon,
+        point_score,
+        center_score,
+        ",".join(differing),
+    )
+    return True
+
+
 def sweep_and_write_price_bands(
     *,
     engine: Engine,
@@ -508,6 +559,8 @@ def sweep_and_write_price_bands(
     horizon: int,
     trade_date: date,
     model_version: str,
+    point_score: float,
+    stats: SweepCycleStats,
 ) -> dict[str, str] | SkipReason:
     """(종목, 시장, horizon) 1건에 대해 밴드 스윕을 실행하고
     `signal_price_bands`에 PROMOTE/DEMOTE 두 파티션을 기록한다
@@ -521,6 +574,10 @@ def sweep_and_write_price_bands(
     (`{"PROMOTE": ..., "DEMOTE": ...}`)을 반환한다 — 커브 1행은 같은 성공
     경로에서 함께 기록되지만(SPEC-SIGNAL-PRICECURVE-001 M2, REQ-PRICECURVE-004),
     이 반환값에는 포함되지 않는다(밴드 INSERT 결과 계약을 바꾸지 않는다).
+
+    격자를 평가하면 격자 중앙의 등급을 `point_score`(같은 종목·horizon의 점 신호)의
+    등급과 비교해 다르면 WARN을 남기고 `stats.grade_mismatches`를 늘린다. 저장과
+    반환값에는 영향이 없다(SPEC-ANALYZER-INFER-003 REQ-AIV-013).
     """
     feature_columns = _union_feature_columns(serving_plan)
     context = prepare_sweep_context(
@@ -539,6 +596,17 @@ def sweep_and_write_price_bands(
     partitions, grid_scores = sweep_price_partitions_with_curve(
         context.grid, boundaries_by_set, prev_close=context.prev_close, evaluate=evaluate
     )
+
+    # 격자는 전일 종가를 중심으로 대칭이라 가운데 점이 전일 종가와 정확히 같다.
+    if _warn_on_grade_mismatch(
+        boundaries_artifact=boundaries_artifact,
+        stock_code=stock_code,
+        market=market,
+        horizon=horizon,
+        point_score=point_score,
+        center_score=float(grid_scores[len(grid_scores) // 2]),
+    ):
+        stats.grade_mismatches += 1
 
     # design.md §7 / REQ-AIR-007: 마지막 모델 로드(정련 평가 포함) 뒤에 매니페스트를 재확인한다.
     if detect_manifest_race(models_root, serving_plan):

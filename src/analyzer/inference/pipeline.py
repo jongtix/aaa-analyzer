@@ -42,7 +42,11 @@ from analyzer.inference.resolution import (
     resolve_serving_targets,
 )
 from analyzer.inference.scoring import resolve_confidence_for_stock
-from analyzer.inference.sweep import _union_feature_columns, sweep_and_write_price_bands
+from analyzer.inference.sweep import (
+    SweepCycleStats,
+    _union_feature_columns,
+    sweep_and_write_price_bands,
+)
 from analyzer.inference.writer import (
     InsertOutcome,
     TradingSignalRow,
@@ -139,8 +143,7 @@ def run_market_inference(
     processed = 0
     skipped_combinations = 0
     partial_failures = 0
-    sweeps_performed = 0
-    sweeps_skipped_complete = 0
+    sweep_stats = SweepCycleStats()
 
     try:
         boundaries = load_grade_boundaries()
@@ -257,10 +260,10 @@ def run_market_inference(
                     if is_sweep_complete(
                         engine, stock_id=stock_id, trade_date=trade_date, horizon=horizon
                     ):
-                        sweeps_skipped_complete += 1
+                        sweep_stats.skipped_complete += 1
                         continue
 
-                    sweeps_performed += 1  # 스킵되거나 오류로 끝나도 수행으로 센다
+                    sweep_stats.performed += 1  # 스킵되거나 오류로 끝나도 수행으로 센다
                     sweep_result = sweep_and_write_price_bands(
                         engine=engine,
                         calendar=calendar,
@@ -273,6 +276,8 @@ def run_market_inference(
                         horizon=horizon,
                         trade_date=trade_date,
                         model_version=model_version,
+                        point_score=score_cols.score,
+                        stats=sweep_stats,
                     )
                     if isinstance(sweep_result, SkipReason):
                         # REQ-APL-105: 밴드 스윕 스킵은 이미 완료된 점 신호
@@ -304,11 +309,13 @@ def run_market_inference(
                 processed += 1
 
         logger.info(
-            "추론 사이클 종료 market=%s trade_date=%s sweep_performed=%d sweep_skipped_complete=%d",
+            "추론 사이클 종료 market=%s trade_date=%s sweep_performed=%d "
+            "sweep_skipped_complete=%d grade_mismatch=%d",
             market,
             trade_date,
-            sweeps_performed,
-            sweeps_skipped_complete,
+            sweep_stats.performed,
+            sweep_stats.skipped_complete,
+            sweep_stats.grade_mismatches,
         )
         metrics.observe_cycle_duration(market=market, seconds=time.monotonic() - start)
         # SPEC-OBSV-ANALYZER-DEADMAN-001 REQ-DMR-002: 사이클이 성공적으로
