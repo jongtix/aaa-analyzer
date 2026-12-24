@@ -61,6 +61,7 @@ from analyzer.inference.resolution import (
     detect_manifest_race,
 )
 from analyzer.inference.writer import (
+    PRICE_BAND_BOUNDARY_SETS,
     PriceBandRow,
     PriceCurveRow,
     insert_signal_price_bands,
@@ -533,7 +534,7 @@ def sweep_and_write_price_bands(
 
     boundaries_by_set = {
         boundary_set: boundaries_artifact.boundaries_for(market, horizon, boundary_set)
-        for boundary_set in (BoundarySet.PROMOTE, BoundarySet.DEMOTE)
+        for boundary_set in PRICE_BAND_BOUNDARY_SETS
     }
     partitions, grid_scores = sweep_price_partitions_with_curve(
         context.grid, boundaries_by_set, prev_close=context.prev_close, evaluate=evaluate

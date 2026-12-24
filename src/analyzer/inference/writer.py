@@ -26,6 +26,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
+from analyzer.inference.boundaries_store import BoundarySet
+
 _KST = ZoneInfo("Asia/Seoul")
 """CLAUDE.md 공통 규칙: 모든 타임스탬프는 KST(Asia/Seoul) 기준(`orchestration/
 scheduler.py`·`orchestration/staleness.py`와 동일 관례)."""
@@ -131,6 +133,10 @@ def insert_trading_signal(engine: Engine, row: TradingSignalRow) -> str:
             return InsertOutcome.SKIPPED_DUPLICATE
     return InsertOutcome.INSERTED
 
+
+PRICE_BAND_BOUNDARY_SETS: tuple[BoundarySet, ...] = (BoundarySet.PROMOTE, BoundarySet.DEMOTE)
+"""`signal_price_bands`에 저장하는 경계 세트 — 스윕의 저장 대상과 `is_sweep_complete()`의
+완료 판정이 같은 목록을 쓴다."""
 
 _SELECT_PRICE_BAND_EXISTS_SQL = text(
     "SELECT 1 FROM signal_price_bands "
@@ -301,3 +307,27 @@ def insert_signal_price_curve(engine: Engine, row: PriceCurveRow) -> str:
     except IntegrityError:
         return InsertOutcome.SKIPPED_DUPLICATE
     return InsertOutcome.INSERTED
+
+
+# @MX:NOTE: [AUTO] 완료 판정은 `model_version`을 보지 않는다 — 저장 함수의 사전 조회와 같은
+# 조건이라, 그 사이 모델이 바뀌어도 DB에 남는 결과는 스윕을 다시 돌렸을 때와 같다.
+# @MX:SPEC: SPEC-ANALYZER-INFER-003 REQ-AIV-008/009
+def is_sweep_complete(engine: Engine, *, stock_id: int, trade_date: date, horizon: int) -> bool:
+    """(종목, 거래일, horizon)의 PROMOTE·DEMOTE 밴드와 가격 곡선이 모두 저장돼 있는지
+    조회한다. 하나라도 없으면 `False`다.
+
+    한 경계 세트의 밴드는 한 트랜잭션으로 저장되므로 행이 하나라도 있으면 그 세트는
+    완성본이다. 곡선은 별도 트랜잭션이라 밴드만 있고 곡선이 없는 상태가 생길 수 있다.
+    """
+    key = {
+        "stock_id": stock_id,
+        "trade_date": trade_date,
+        "horizon": format_horizon_label(horizon),
+    }
+    lookups = [
+        (_SELECT_PRICE_BAND_EXISTS_SQL, {**key, "boundary_set": boundary_set.value})
+        for boundary_set in PRICE_BAND_BOUNDARY_SETS
+    ]
+    lookups.append((_SELECT_PRICE_CURVE_EXISTS_SQL, key))
+    with engine.connect() as conn:
+        return all(conn.execute(sql, params).scalar() == 1 for sql, params in lookups)
