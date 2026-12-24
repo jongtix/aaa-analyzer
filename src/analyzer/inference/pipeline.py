@@ -48,6 +48,7 @@ from analyzer.inference.writer import (
     TradingSignalRow,
     format_model_version,
     insert_trading_signal,
+    is_sweep_complete,
 )
 from analyzer.training.models import HORIZONS
 
@@ -138,6 +139,8 @@ def run_market_inference(
     processed = 0
     skipped_combinations = 0
     partial_failures = 0
+    sweeps_performed = 0
+    sweeps_skipped_complete = 0
 
     try:
         boundaries = load_grade_boundaries()
@@ -248,6 +251,16 @@ def run_market_inference(
                         market=market, horizon=horizon, signal_class=str(signal_class)
                     )
 
+                    # SPEC-ANALYZER-INFER-003 REQ-AIV-008/011: 결과가 모두 저장된
+                    # 조합은 스윕만 건너뛴다. 정상 상태이므로 종목 스킵이나 부분
+                    # 실패로 세지 않는다.
+                    if is_sweep_complete(
+                        engine, stock_id=stock_id, trade_date=trade_date, horizon=horizon
+                    ):
+                        sweeps_skipped_complete += 1
+                        continue
+
+                    sweeps_performed += 1  # 스킵되거나 오류로 끝나도 수행으로 센다
                     sweep_result = sweep_and_write_price_bands(
                         engine=engine,
                         calendar=calendar,
@@ -290,6 +303,13 @@ def run_market_inference(
             else:
                 processed += 1
 
+        logger.info(
+            "추론 사이클 종료 market=%s trade_date=%s sweep_performed=%d sweep_skipped_complete=%d",
+            market,
+            trade_date,
+            sweeps_performed,
+            sweeps_skipped_complete,
+        )
         metrics.observe_cycle_duration(market=market, seconds=time.monotonic() - start)
         # SPEC-OBSV-ANALYZER-DEADMAN-001 REQ-DMR-002: 사이클이 성공적으로
         # 완료된 시점(예외 없이 이 지점에 도달)에 완료 시각(UTC epoch 초)을
