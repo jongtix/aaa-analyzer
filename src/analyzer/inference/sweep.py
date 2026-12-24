@@ -43,7 +43,10 @@ from analyzer.data.models import TradingCalendar
 from analyzer.data.repository import fetch_corporate_events, fetch_daily_ohlcv, fetch_investor_trend
 from analyzer.features.classification import FeatureClass, classify_feature
 from analyzer.features.supply_demand import compute_supply_demand_features
-from analyzer.features.technical import compute_technical_features
+from analyzer.features.technical import (
+    compute_price_dependent_features,
+    compute_technical_features,
+)
 from analyzer.inference.boundaries_store import (
     BoundarySet,
     GradeBoundariesArtifact,
@@ -220,15 +223,6 @@ def _frozen_columns(feature_columns: Sequence[str]) -> list[str]:
     return [c for c in feature_columns if classify_feature(c) == FeatureClass.FROZEN]
 
 
-def _freeze_last_row_at_price(adjusted: pd.DataFrame, price: float) -> pd.DataFrame:
-    """`adjusted`의 마지막 행 `close_price`만 `price`로 치환한 사본을
-    반환한다 — open/high/low/volume은 그대로 유지된다(TECHSPEC:1192
-    "가상 종가로 간주하고 나머지 조건은 전일과 동일")."""
-    virtual = adjusted.copy()
-    virtual.iloc[-1, virtual.columns.get_loc("close_price")] = price
-    return virtual
-
-
 @dataclass(frozen=True, slots=True, eq=False)
 class SweepContext:
     """(종목, 시장) 1건의 밴드 스윕 평가 입력 — 수정 주가 이력과 동결(FROZEN)
@@ -297,23 +291,20 @@ def prepare_sweep_context(
 
 
 def feature_matrix_at_prices(context: SweepContext, prices: np.ndarray) -> pd.DataFrame:
-    """가격마다 PRICE_DERIVED 컬럼을 `compute_technical_features()` 재호출로
-    재계산하고(전체 이력을 다시 통과시켜야 롤링 윈도가 올바르게 갱신된다),
-    FROZEN 컬럼은 동결 값으로 채운 피처 행렬을 만든다 — 격자 가격과 정련
-    가격이 같은 경로를 쓴다(REQ-AIR-006). 컬럼 순서는 `feature_columns`
-    그대로다(예측 시 `predict.py`의 컬럼 선택과 정합)."""
-    price_derived_cols = list(context.price_derived_columns)
-    price_derived_rows: list[pd.Series] = []
-    for price in prices:
-        virtual = _freeze_last_row_at_price(context.adjusted, float(price))
-        recomputed = compute_technical_features(virtual)
-        last = recomputed.tail(1).reset_index(drop=True).iloc[0]
-        missing = [c for c in price_derived_cols if c not in last.index]
-        if missing:
-            raise ValueError(f"밴드 스윕에 필요한 PRICE_DERIVED 피처 컬럼이 누락되었다: {missing}")
-        price_derived_rows.append(last[price_derived_cols])
+    """가격마다 마지막 행 종가만 그 가격으로 본(나머지 조건은 전일과 동일,
+    TECHSPEC:1192) PRICE_DERIVED 컬럼을 `compute_price_dependent_features()`로 한 번에
+    계산하고, FROZEN 컬럼은 동결 값으로 채운 피처 행렬을 만든다 — 격자 가격과 정련
+    가격이 같은 경로를 쓴다(REQ-AIR-006, SPEC-ANALYZER-INFER-003 REQ-AIV-001/003). 컬럼
+    순서는 `feature_columns` 그대로다(예측 시 `predict.py`의 컬럼 선택과 정합).
 
-    matrix = pd.DataFrame(price_derived_rows).reset_index(drop=True)
+    모델이 요구하는 PRICE_DERIVED 컬럼을 계산하지 못하면 이름을 담은 `ValueError`를
+    던진다 — 결측으로 채우거나 전체 이력 재계산으로 되돌아가지 않는다(REQ-AIV-004)."""
+    computed = compute_price_dependent_features(context.adjusted, prices)
+    missing = [c for c in context.price_derived_columns if c not in computed.columns]
+    if missing:
+        raise ValueError(f"밴드 스윕에 필요한 PRICE_DERIVED 피처 컬럼이 누락되었다: {missing}")
+
+    matrix = computed.loc[:, list(context.price_derived_columns)]
     for col, value in context.frozen_values.items():
         matrix[col] = value
     return matrix.loc[:, list(context.feature_columns)]

@@ -1,7 +1,8 @@
 """밴드 스윕 + signal_price_bands INSERT + 학습 잡 레이스 방어 테스트
 (SPEC-ANALYZER-INFER-001 M6, REQ-AIF-110/111/060, design.md §5/§7,
 AC-AIF-018/019/011) + 격자 칸 안 경계 정련·연속 파티션
-(SPEC-ANALYZER-INFER-002, AC-AIR-001~010).
+(SPEC-ANALYZER-INFER-002, AC-AIR-001~010) + 가격 의존 피처 일괄 계산
+(SPEC-ANALYZER-INFER-003 M1, AC-AIV-004/005/007).
 
 실 DB 접속 없이 `analyzer.data.repository`의 fetch 함수를 모킹한 단위
 테스트다 — 모델 파일은 실제 LightGBM/XGBoost 부스터를 임시 디렉토리에
@@ -10,8 +11,12 @@ AC-AIF-018/019/011) + 격자 칸 안 경계 정련·연속 파티션
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, timedelta
+from itertools import repeat
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -21,8 +26,20 @@ import pandas as pd
 import pytest
 import xgboost as xgb
 from _pandas_helpers import col
+from _price_feature_corpus import (
+    CASES,
+    PRICE_FEATURE_COLUMNS,
+    Case,
+    frame_of,
+    grid_of,
+    legacy_features,
+    legacy_grid_features,
+)
+from xgboost.core import XGBoostError
 
 from analyzer.data.models import TradingCalendar
+from analyzer.features.classification import FEATURE_REGISTRY, FeatureClass
+from analyzer.features.technical import compute_technical_features
 from analyzer.inference import sweep as sweep_module
 from analyzer.inference.boundaries_store import (
     BoundarySet,
@@ -38,6 +55,7 @@ from analyzer.inference.sweep import (
     MERGE_THRESHOLD_PCT,
     OVERSEAS_GRID_RANGE_PCT,
     PriceBand,
+    SweepContext,
     assemble_sweep_feature_matrix,
     build_price_grid,
     merge_adjacent_bands,
@@ -823,9 +841,8 @@ class TestSweepPricePartitionsWithCurve:
         center_index = len(context.grid) // 2
         assert context.grid[center_index] == pytest.approx(context.prev_close)
 
-        # 오프셋 0 피처 행 — `_freeze_last_row_at_price(adjusted, prev_close)`는
-        # 마지막 행 close_price가 이미 prev_close이므로 실질적으로 변형이
-        # 없는 "기준" 피처 행이다(REQ-005).
+        # 오프셋 0 피처 행 — 마지막 행 close_price가 이미 prev_close이므로
+        # 실질적으로 변형이 없는 "기준" 피처 행이다(REQ-005).
         base_matrix = sweep_module.feature_matrix_at_prices(context, np.array([context.prev_close]))
         predictions = sweep_module.predict_point_models_batch(plan, base_matrix)
         expected = sweep_module.compute_score_columns(
@@ -1289,3 +1306,296 @@ class TestSharedEvaluationPath:
             sweep_module.score_prices(plan, refine_matrix),
             sweep_module.score_prices(plan, grid_matrix)[picks],
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _SweepHarness:
+    """DB·저장 함수를 대역으로 바꾼 스윕 1회 실행기와 호출 기록."""
+
+    run: Callable[[], object]
+    recompute: MagicMock
+    insert_bands: MagicMock
+    insert_curve: MagicMock
+
+
+@contextmanager
+def _sweep_harness(
+    tmp_path: Path, market: str, feature_columns: list[str]
+) -> Iterator[_SweepHarness]:
+    dates = _weekdays(date(2026, 1, 1), date(2026, 4, 1))
+    plan = ServingPlan(
+        market=market,
+        horizon=20,
+        active_strategy="xgboost",
+        algorithms=("xgboost",),
+        manifests={},
+        model_paths={
+            "xgboost": _train_xgboost(tmp_path, f"xgb_{market}", feature_columns, seed=35)
+        },
+    )
+    boundaries_artifact = MagicMock()
+    boundaries_artifact.boundaries_for.return_value = _SYNTHETIC_BASE_BOUNDARIES
+
+    def run() -> object:
+        return sweep_and_write_price_bands(
+            engine=MagicMock(),
+            calendar=_calendar(date(2025, 12, 1), date(2026, 4, 10)),
+            boundaries_artifact=boundaries_artifact,
+            serving_plan=plan,
+            models_root=tmp_path,
+            stock_id=1,
+            stock_code="A1",
+            market=market,
+            horizon=20,
+            trade_date=dates[-1],
+            model_version="test",
+        )
+
+    with (
+        patch("analyzer.inference.sweep.fetch_daily_ohlcv", return_value=_ohlcv("A1", dates)),
+        patch("analyzer.inference.sweep.fetch_corporate_events", return_value=_empty_events()),
+        patch("analyzer.inference.sweep.fetch_investor_trend", return_value=_trend("A1", dates)),
+        patch("analyzer.inference.sweep.detect_manifest_race", return_value=False),
+        patch(
+            "analyzer.inference.sweep.compute_technical_features",
+            wraps=compute_technical_features,
+        ) as recompute,
+        patch("analyzer.inference.sweep.insert_signal_price_bands") as insert_bands,
+        patch("analyzer.inference.sweep.insert_signal_price_curve") as insert_curve,
+    ):
+        yield _SweepHarness(run, recompute, insert_bands, insert_curve)
+
+
+class TestVectorizedPriceFeatures:
+    """SPEC-ANALYZER-INFER-003 AC-AIV-004/005: 스윕은 가격 의존 피처를 한 번에 계산한다."""
+
+    @pytest.mark.parametrize("market", ["domestic", "overseas"])
+    def test_full_history_recompute_count_does_not_depend_on_price_count(
+        self, tmp_path: Path, market: str
+    ):
+        # 격자는 국내 121점·해외 87점이고 정련 가격이 더해지지만, 전체 이력 계산은
+        # 동결(FROZEN) 값을 준비할 때의 1회뿐이어야 한다.
+        with _sweep_harness(tmp_path, market, ["ROC_60", "KMID", "foreign_net_ratio"]) as sweep:
+            sweep.run()
+
+        assert sweep.recompute.call_count == 1
+        assert sweep.insert_bands.call_count == 2
+        assert sweep.insert_curve.call_count == 1
+
+    def test_unknown_price_derived_feature_fails_with_its_name_and_stores_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setitem(FEATURE_REGISTRY, "VWAP_5", FeatureClass.PRICE_DERIVED)
+
+        with (
+            _sweep_harness(tmp_path, "domestic", ["ROC_60", "VWAP_5"]) as sweep,
+            pytest.raises(ValueError, match="VWAP_5"),
+        ):
+            sweep.run()
+
+        sweep.insert_bands.assert_not_called()
+        sweep.insert_curve.assert_not_called()
+
+    def test_scores_are_bitwise_independent_of_batch(self, tmp_path: Path):
+        # Arrange
+        case = next(c for c in CASES if c.name == "walk_50000")
+        context = _corpus_context(case)
+        columns = list(PRICE_FEATURE_COLUMNS)
+        plans = [
+            _single_plan("lightgbm", _train_lightgbm(tmp_path, "lgb_batch", columns, seed=36)),
+            _single_plan("xgboost", _train_xgboost(tmp_path, "xgb_batch", columns, seed=36)),
+        ]
+        order = np.random.default_rng(7).permutation(len(context.grid))
+        batches = [
+            [order],
+            np.split(order, range(5, len(order), 5)),
+            np.split(order, range(1, len(order))),
+        ]
+
+        for plan in plans:
+            evaluate = _evaluator(plan, context, sweep_module.feature_matrix_at_prices)
+            whole = evaluate(context.grid)
+
+            # Act & Assert
+            for batch in batches:
+                scores = np.concatenate([evaluate(context.grid[indexes]) for indexes in batch])
+                assert scores.tobytes() == whole[order].tobytes()
+
+
+def _corpus_context(case: Case) -> SweepContext:
+    frame = frame_of(case)
+    return SweepContext(
+        grid=grid_of(case),
+        prev_close=float(frame["close_price"].to_numpy()[-1]),
+        adjusted=frame,
+        feature_columns=PRICE_FEATURE_COLUMNS,
+        price_derived_columns=PRICE_FEATURE_COLUMNS,
+        frozen_values={},
+    )
+
+
+def _single_plan(algorithm: str, model_path: Path) -> ServingPlan:
+    return ServingPlan(
+        market="domestic",
+        horizon=20,
+        active_strategy=algorithm,
+        algorithms=(algorithm,),
+        manifests={},
+        model_paths={algorithm: model_path},
+    )
+
+
+def _evaluator(
+    plan: ServingPlan,
+    context: SweepContext,
+    features: Callable[[SweepContext, np.ndarray], pd.DataFrame],
+) -> Callable[[np.ndarray], np.ndarray]:
+    return lambda prices: sweep_module.score_prices(plan, features(context, prices))
+
+
+@dataclass(frozen=True, slots=True)
+class _TrainedModel:
+    plan: ServingPlan
+    boundaries: dict[BoundarySet, dict[str, float]]
+
+
+@pytest.fixture(scope="module")
+def trained_models(tmp_path_factory: pytest.TempPathFactory) -> dict[str, _TrainedModel]:
+    """말뭉치와 같은 분포의 피처로 학습한 고정 시드 모델 — 25개 피처의 분기 임계값이
+    실제 값 범위 안에 놓여, 피처 값의 작은 차이가 등급에 드러날 수 있게 한다."""
+    directory = tmp_path_factory.mktemp("parity_models")
+    columns = list(PRICE_FEATURE_COLUMNS)
+    training = pd.concat(
+        [
+            compute_technical_features(frame_of(case))[columns]
+            for case in CASES
+            if case.name in ("walk_50000", "revert_50000", "halt_60")
+        ],
+        ignore_index=True,
+    ).iloc[::5]
+    noise = np.random.default_rng(37).normal(scale=0.01, size=len(training))
+    target = (
+        -col(training, "MA_20").fillna(0.0)
+        + 0.5 * col(training, "ROC_5").fillna(0.0)
+        + col(training, "STD_20").fillna(0.0) * col(training, "CORR_20").fillna(0.0)
+        + 0.02 * col(training, "RANK_60").fillna(0.0)
+        + noise
+    ).to_numpy(dtype=float)
+
+    lightgbm_model = lgb.LGBMRegressor(n_estimators=60, random_state=0, n_jobs=1, verbosity=-1)
+    lightgbm_model.fit(training, target)
+    lightgbm_path = directory / "model.txt"
+    lightgbm_model.booster_.save_model(str(lightgbm_path))
+    xgboost_model = xgb.XGBRegressor(n_estimators=60, random_state=0, n_jobs=1, verbosity=0)
+    xgboost_model.fit(training, target)
+    xgboost_path = directory / "model.json"
+    xgboost_model.get_booster().save_model(str(xgboost_path))
+
+    models: dict[str, _TrainedModel] = {}
+    for algorithm, path in (("lightgbm", lightgbm_path), ("xgboost", xgboost_path)):
+        _write_sidecar(path, columns)
+        plan = _single_plan(algorithm, path)
+        cuts = np.quantile(sweep_module.score_prices(plan, training), [0.1, 0.3, 0.7, 0.9])
+        base = dict(zip(_SYNTHETIC_BASE_BOUNDARIES, cuts.tolist(), strict=True))
+        delta = 0.1 * float(np.diff(cuts).min())
+        models[algorithm] = _TrainedModel(
+            plan=plan,
+            boundaries={
+                boundary_set: shift_boundaries(base, delta=delta, boundary_set=boundary_set)
+                for boundary_set in BoundarySet
+            },
+        )
+    return models
+
+
+def _sweep_mismatches(
+    case: Case, model: _TrainedModel, legacy_grid: pd.DataFrame
+) -> tuple[list[str], int]:
+    """두 계산으로 스윕을 끝까지 수행해 (불일치 설명 목록, 기존 계산의 PROMOTE 밴드 수)를
+    돌려준다. 프로세스 풀에서 실행하므로 모듈 수준 함수다."""
+    context = _corpus_context(case)
+
+    def legacy(source: SweepContext, prices: np.ndarray) -> pd.DataFrame:
+        if np.array_equal(prices, source.grid):
+            return legacy_grid
+        return legacy_features(source.adjusted, prices)
+
+    partition_sets = {s: model.boundaries[s] for s in _PARTITION_SETS}
+    (old_bands, old_scores), (new_bands, new_scores) = (
+        sweep_module.sweep_price_partitions_with_curve(
+            context.grid,
+            partition_sets,
+            prev_close=context.prev_close,
+            evaluate=_evaluator(model.plan, context, features),
+        )
+        for features in (legacy, sweep_module.feature_matrix_at_prices)
+    )
+    mismatches = [
+        f"{case} {boundary_set.value} 격자 등급"
+        for boundary_set, boundaries in model.boundaries.items()
+        if (
+            classify_grades(old_scores, boundaries) != classify_grades(new_scores, boundaries)
+        ).any()
+    ]
+    # PriceBand 비교는 밴드 개수·등급·경계 가격을 모두 포함한다.
+    mismatches += [
+        f"{case} {boundary_set.value} 밴드"
+        for boundary_set in _PARTITION_SETS
+        if old_bands[boundary_set] != new_bands[boundary_set]
+    ]
+    return mismatches, len(old_bands[BoundarySet.PROMOTE])
+
+
+def _sweep_all(cases: list[Case], model: _TrainedModel) -> list[tuple[list[str], int]]:
+    grids = [legacy_grid_features(case) for case in cases]
+    with ProcessPoolExecutor() as pool:
+        return list(pool.map(_sweep_mismatches, cases, repeat(model), grids))
+
+
+class TestGradeAndBandParity:
+    """AC-AIV-007 (REQ-AIV-006): 두 계산으로 끝까지 수행한 스윕의 등급·밴드가 같다."""
+
+    @pytest.mark.parametrize("algorithm", ["lightgbm", "xgboost"])
+    def test_general_and_short_history_sweeps_are_identical(
+        self, trained_models: dict[str, _TrainedModel], algorithm: str
+    ):
+        cases = [
+            case
+            for case in CASES
+            if case.compares_with_legacy and len(frame_of(case)) >= LOOKBACK_TRADING_DAYS
+        ]
+
+        results = _sweep_all(cases, trained_models[algorithm])
+
+        assert [m for mismatches, _ in results for m in mismatches] == []
+        # 등급이 하나뿐인 스윕은 어떤 계산이든 같으므로, 대부분이 여러 밴드인지 확인한다.
+        assert sum(band_count > 1 for _, band_count in results) > len(cases) / 2
+
+    @pytest.mark.parametrize("algorithm", ["lightgbm", "xgboost"])
+    def test_halted_history_mismatches_are_recorded(
+        self, trained_models: dict[str, _TrainedModel], algorithm: str
+    ):
+        # 시가 0이면 KBAR가 inf가 되고 XGBoost는 inf 입력을 거부한다 — 기존 계산도 같아
+        # 비교할 등급이 없다(다음 테스트가 두 계산이 똑같이 실패함을 확인한다).
+        cases = [
+            case
+            for case in CASES
+            if case.bundle == "halt"
+            and not (algorithm == "xgboost" and case.name == "halt_60_zero_ohl")
+        ]
+
+        results = _sweep_all(cases, trained_models[algorithm])
+
+        mismatches = [m for found, _ in results for m in found]
+        print(f"[기록] {algorithm} 거래정지 {len(cases)}건 불일치={len(mismatches)} {mismatches}")
+
+    def test_zero_open_is_rejected_by_xgboost_in_both_calculations(
+        self, trained_models: dict[str, _TrainedModel]
+    ):
+        case = next(c for c in CASES if c.name == "halt_60_zero_ohl")
+        plan = trained_models["xgboost"].plan
+        new = sweep_module.feature_matrix_at_prices(_corpus_context(case), grid_of(case))
+
+        for matrix in (legacy_grid_features(case), new):
+            with pytest.raises(XGBoostError, match="Input data contains `inf`"):
+                sweep_module.score_prices(plan, matrix)
