@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from analyzer.training.cache import (
@@ -18,6 +19,7 @@ from analyzer.training.cache import (
     cache_path,
     load_cached_dataset,
     save_dataset_to_cache,
+    source_fingerprint,
 )
 
 
@@ -69,13 +71,13 @@ class TestAtomicCacheWrite:
         # Arrange — Parquet 쓰기가 일부 바이트를 쓴 뒤 예외로 중단되도록 만든다.
         df = pd.DataFrame({"trade_date": [date(2026, 8, 8)], "label_D20": [0.05]})
 
-        def _partial_write_then_fail(path: Path, *_args: object, **_kwargs: object) -> None:
-            Path(path).write_bytes(b"PAR1-partial")
+        def _partial_write_then_fail(_table: object, where: Path, **_kwargs: object) -> None:
+            Path(where).write_bytes(b"PAR1-partial")
             raise OSError("디스크 쓰기 중단")
 
         # Act
         with (
-            patch.object(pd.DataFrame, "to_parquet", side_effect=_partial_write_then_fail),
+            patch("analyzer.training.cache.pq.write_table", side_effect=_partial_write_then_fail),
             pytest.raises(OSError, match="디스크 쓰기 중단"),
         ):
             save_dataset_to_cache(df, tmp_path, "domestic", date(2026, 8, 8), "v1")
@@ -136,3 +138,92 @@ class TestAssembleDatasetCached:
         )
 
         assert db_query_mock.call_count == 2
+
+
+class TestSourceFingerprint:
+    """OD-6 후속: 캐시가 어떤 조정·피처·레이블 로직으로 만들어졌는지 소스 해시로 식별한다."""
+
+    def test_fingerprint_is_stable_hex_digest(self):
+        first = source_fingerprint()
+        second = source_fingerprint()
+
+        assert first == second
+        assert len(first) == 64
+        int(first, 16)
+
+    def test_fingerprint_changes_when_covered_source_changes(self, tmp_path: Path):
+        from analyzer.training.cache import _fingerprint_sources
+
+        package = tmp_path / "pkg"
+        (package / "data").mkdir(parents=True)
+        (package / "data" / "split.py").write_text("RULE = 1\n", encoding="utf-8")
+
+        before = _fingerprint_sources(package, ("data",))
+        (package / "data" / "split.py").write_text("RULE = 2\n", encoding="utf-8")
+        after = _fingerprint_sources(package, ("data",))
+
+        assert before != after
+
+    def test_fingerprint_ignores_files_outside_coverage(self, tmp_path: Path):
+        from analyzer.training.cache import _fingerprint_sources
+
+        package = tmp_path / "pkg"
+        (package / "data").mkdir(parents=True)
+        (package / "api").mkdir()
+        (package / "data" / "split.py").write_text("RULE = 1\n", encoding="utf-8")
+        (package / "api" / "main.py").write_text("A = 1\n", encoding="utf-8")
+
+        before = _fingerprint_sources(package, ("data",))
+        (package / "api" / "main.py").write_text("A = 2\n", encoding="utf-8")
+        after = _fingerprint_sources(package, ("data",))
+
+        assert before == after
+
+
+class TestFingerprintInvalidation:
+    """파일명이 같아도 만든 코드가 다르면 미스로 취급해 재계산하고 덮어쓴다."""
+
+    def _df(self, value: float) -> pd.DataFrame:
+        return pd.DataFrame({"trade_date": [date(2026, 8, 8)], "label_D20": [value]})
+
+    def test_save_records_fingerprint_in_parquet_metadata(self, tmp_path: Path):
+        path = save_dataset_to_cache(self._df(0.1), tmp_path, "domestic", date(2026, 8, 8), "v2")
+
+        metadata = pq.read_schema(path).metadata
+
+        assert metadata[b"aaa.source_fingerprint"].decode() == source_fingerprint()
+
+    def test_load_returns_none_when_fingerprint_differs(self, tmp_path: Path):
+        save_dataset_to_cache(self._df(0.1), tmp_path, "domestic", date(2026, 8, 8), "v2")
+
+        with patch("analyzer.training.cache.source_fingerprint", return_value="changed"):
+            loaded = load_cached_dataset(tmp_path, "domestic", date(2026, 8, 8), "v2")
+
+        assert loaded is None
+
+    def test_load_returns_none_when_cache_has_no_fingerprint(self, tmp_path: Path):
+        # 지문 도입 이전에 만들어진 캐시(v1/v2 파일)는 지문이 없어 미스여야 한다.
+        legacy = cache_path(tmp_path, "domestic", date(2026, 8, 8), "v2")
+        self._df(0.1).to_parquet(legacy, engine="pyarrow", index=False)
+
+        assert load_cached_dataset(tmp_path, "domestic", date(2026, 8, 8), "v2") is None
+
+    def test_stale_cache_is_recomputed_and_overwritten(self, tmp_path: Path):
+        assemble_fn = MagicMock(side_effect=[self._df(0.1), self._df(0.2)])
+        kwargs = {
+            "cache_dir": tmp_path,
+            "market": "domestic",
+            "data_as_of": date(2026, 8, 8),
+            "feature_code_version": "v2",
+            "assemble_fn": assemble_fn,
+        }
+
+        assemble_dataset_cached(**kwargs)
+        with patch("analyzer.training.cache.source_fingerprint", return_value="changed"):
+            recomputed = assemble_dataset_cached(**kwargs)
+            hit = assemble_dataset_cached(**kwargs)
+
+        assert assemble_fn.call_count == 2
+        assert recomputed["label_D20"].iloc[0] == 0.2
+        assert hit["label_D20"].iloc[0] == 0.2
+        assert len(list(tmp_path.glob("features_*.parquet"))) == 1
